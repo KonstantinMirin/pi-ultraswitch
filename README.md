@@ -9,14 +9,16 @@ in the status bar, and fail over automatically when a window runs out.
 
 - **Status bar** — `zai: key-a · 28%/5h · 5%/wk · reset 01:41`, refreshed
   every 90 seconds from Z.ai's usage monitor (one quota-free GET per key).
-- **`/uswitch`** — status table of all keys; `next` forces the best
-  available key; `use <label>` picks one; `add` registers a new
+- **`/uswitch`** — status table of all keys; `next` switches to the best
+  available key other than the current one (a forced pick — it is not a
+  balance operation); `use <label>` picks one; `add` registers a new
   subscription (label + key, validated against the monitor before saving;
   clipboard via `pbpaste` so the key is never displayed).
-- **Even usage** — when the active key is `hysteresisPct` (8) points more
-  used than the least-used key and at least `minIntervalMs` (5 min) has
-  passed since the last switch, rotation moves to the least-used key, so
-  the windows deplete together instead of one hitting the wall.
+- **Even usage** — keys within 8 percentage points of each other stay
+  put; at 8 or more (`hysteresisPct`), and at least `minIntervalMs` (5 min)
+  after the last switch, rotation moves to the least-used key, so the
+  windows deplete together instead of one hitting the wall. The constants
+  live in `DEFAULT_POLICY` in `src/rotation.ts`.
 - **Exhaustion failover** — a key at ≥95% of its 5-hour window is benched
   until its reset time and traffic moves immediately.
 - **Sustained-429 escalation** — transient 429s (Z.ai code 1302:
@@ -39,13 +41,16 @@ subagents — on its next request, with no restarts. The extension flips that
 symlink; Pi's own 429 retry re-resolves the key, which is what makes the
 failover seamless.
 
-Key files (shared with the `zswap` CLI in `bin/`):
+Key store, shared by the extension and the `zswap` CLI (one implementation:
+the CLI is a thin launcher over `src/cli.ts`):
 
 ```
 ~/.pi/zai-keys/          (override with PI_ULTRASWITCH_ROOT)
   keys/<label>   one API key per subscription (mode 600)
   current        symlink → keys/<label>
-  state.json     rotation state (atomic writes, shared by all sessions)
+  state.json     rotation state — lastSwitchAt (hysteresis clock) and
+                 keys.<label>.deadUntil (bench markers); read and written
+                 by both the extension and the CLI (atomic writes)
 ```
 
 Usage data comes from `GET https://api.z.ai/api/monitor/usage/quota/limit`
@@ -65,7 +70,12 @@ pi install ~/projects/pi-ultraswitch
 pi install npm:pi-ultraswitch
 ```
 
-`zswap` (optional CLI companion) is in `bin/` — copy it anywhere on PATH.
+`zswap` (CLI companion) is a thin launcher: `bin/zswap` runs
+`src/cli.ts`, which shares every store primitive — the atomic swap, the
+key-set semantics, the label guard, the hysteresis clock — with the
+extension. Run it from the repo or symlink `bin/zswap` onto PATH; it
+needs node with TypeScript type stripping (≥ 23.6, or 22.6 with
+`--experimental-strip-types`).
 
 Then:
 
@@ -73,8 +83,9 @@ Then:
    `~/.pi/agent/models.json`, and that there is **no** stored `zai`
    credential in `~/.pi/agent/auth.json` (a stored credential outranks
    models.json — run `/logout zai` once, and do not `/login zai` again).
-2. Add keys: `/uswitch add` inside Pi, or
-   `pbpaste > ~/.pi/zai-keys/keys/<label>` from a shell.
+2. Add keys: `/uswitch add` inside Pi, or from a shell
+   `(umask 077; pbpaste > ~/.pi/zai-keys/keys/<label>)` (the subshell keeps
+   the key file mode 600).
 3. `/reload` in each running session (or restart).
 
 Configuration: `PI_ULTRASWITCH_ROOT` (keys directory, default
@@ -93,21 +104,28 @@ Configuration: `PI_ULTRASWITCH_ROOT` (keys directory, default
 - Z.ai's 1302 is per-account concurrency: sustained parallel load is a
   legitimate reason to rotate (traffic spreads across accounts), transient
   bursts are not — hence the escalation tiering.
-- One monitor host is hardcoded (`https://api.z.ai`); both global and
-  China keys work on it.
+- The monitor host is one global setting (`PI_ULTRASWITCH_MONITOR_BASE`,
+  default `https://api.z.ai`) applied to every key; there is no per-key
+  host. Both global and China-bought keys work on the default.
 - All keys must target the same endpoint; a China-endpoint provider would
   need a separate models.json provider entry.
 
 ## Development
 
 ```bash
-npm test        # node --test src/*.test.ts — pure logic: parsing, policy, store
+npm test   # node --test src/*.test.ts — 46 tests: parsing, wire contract,
+           # policy matrix, store, atomic-swap race, and the wiring harness
+           # (fake extension API + local HTTP monitor)
 ```
 
 - `src/monitor.ts` — monitor API client + response parsing (pure parse +
   fetch wrapper)
-- `src/rotation.ts` — the rotation policy, pure and clock-free
-- `src/store.ts` — keys/current/state.json file operations
-- `src/index.ts` — extension wiring: events, commands, timers
+- `src/rotation.ts` — the rotation policy: pickTarget/pickNext, bench
+  transitions — pure and clock-free
+- `src/store.ts` — keys/current/state.json: the only fs boundary, with the
+  label guard and the atomic swap
+- `src/index.ts` — extension wiring: events, commands, timers; every
+  switch flows through one `switchTo` seam
+- `src/cli.ts` — the zswap CLI, sharing the store
 
 The extension hot-reloads with `/reload`.

@@ -8,27 +8,31 @@
  *   session on its next request — no restarts.
  * - Pi's provider layer retries 429s itself; a flip between the 429 and
  *   the retry lands the retry on the fresh key.
- * - Quota comes from Z.ai's monitor endpoint (see monitor.ts); one
- *   quota-free GET per key.
+ * - Quota comes from Z.ai's monitor endpoint (see monitor.ts and
+ *   docs/zai-monitor-api-research.md); one quota-free GET per key.
  *
- * The extension adds:
- * - a footer status line: `zai: key-a · 28%/5h · 5%/wk · reset 01:41`
- * - /uswitch command: status, forced next, use <label>, add
- * - even-usage rotation (rotation.ts) re-evaluated on every poll
- * - sustained-429 escalation: re-poll the quota, then rotate if warranted
+ * Wiring structure: the POLICY (rotation.ts) owns which key to pick and
+ * how benches are derived; this module owns WHEN to ask (poll timer, 429
+ * escalation, manual commands) and applies every switch through ONE seam
+ * (`switchTo`) so the symlink, the hysteresis clock, the escalation
+ * counter, the notify, and the status bar always move together.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execSync } from "node:child_process";
 import { fetchQuota, MONITOR_BASE, type KeyQuota } from "./monitor.ts";
-import { DEFAULT_POLICY, isAvailable, pickTarget } from "./rotation.ts";
+import { DEFAULT_POLICY, nextBench, pickNext, pickTarget } from "./rotation.ts";
 import * as store from "./store.ts";
 
 const POLL_INTERVAL_MS = 90_000;
 const STATUS_ID = "zai";
-const monitorBase = process.env.PI_ULTRASWITCH_MONITOR_BASE ?? MONITOR_BASE;
 
 export default function ultraswitch(pi: ExtensionAPI) {
+  // config is read at construction, not import, so test harnesses can
+  // set the env overrides before calling the factory
+  const monitorBase = process.env.PI_ULTRASWITCH_MONITOR_BASE ?? MONITOR_BASE;
+  const root = store.defaultRoot();
+
   let timer: ReturnType<typeof setInterval> | undefined;
   let uiCtx: ExtensionContext | undefined;
   let quotas = new Map<string, KeyQuota>();
@@ -38,8 +42,6 @@ export default function ultraswitch(pi: ExtensionAPI) {
   let fail429 = 0;
   let lastSuccessAt = 0;
   let escalating = false;
-
-  const root = store.defaultRoot();
 
   function activeLabel(): string {
     return store.readCurrent(root) ?? store.readKeyLabels(root)[0] ?? "(none)";
@@ -54,49 +56,68 @@ export default function ultraswitch(pi: ExtensionAPI) {
     return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
 
+  function fmtQuota(q: KeyQuota): string {
+    return `${q.used5h ?? "?"}%/5h · ${q.usedWeekly ?? "?"}%/wk · reset ${fmtReset(q.reset5h)}`;
+  }
+
   function statusLine(): string {
     const active = activeLabel();
     const q = quotas.get(active);
     if (!q) return `zai: ${active}`;
     if (!q.ok) return `zai: ${active} · ${q.error ?? "no data"}`;
-    return `zai: ${active} · ${q.used5h ?? "?"}%/5h · ${q.usedWeekly ?? "?"}%/wk · reset ${fmtReset(q.reset5h)}`;
+    return `zai: ${active} · ${fmtQuota(q)}`;
   }
 
   function renderStatus(): void {
     if (uiCtx?.hasUI) uiCtx.ui.setStatus(STATUS_ID, statusLine());
   }
 
+  /**
+   * Fetch one key's quota, fold it into the in-memory map (transient
+   * failures keep the last-known quota), derive its bench via the policy,
+   * and persist it. The one refresh path, used by both the poll loop and
+   * the 429 escalation.
+   */
+  async function refreshQuota(label: string): Promise<KeyQuota> {
+    const key = store.readKey(label, root);
+    const prev = quotas.get(label);
+    const fetched: KeyQuota = key
+      ? await fetchQuota(key, label, monitorBase)
+      : { label, ok: false, transient: true, error: "key file unreadable" };
+    const merged = fetched.transient && prev?.ok ? prev : fetched;
+    quotas.set(label, merged);
+
+    const state = store.readState(root);
+    state.keys ??= {};
+    state.keys[label] = { deadUntil: nextBench(fetched, state.keys[label]?.deadUntil, Date.now()) };
+    store.writeState(state, root);
+    return merged;
+  }
+
+  /**
+   * The ONE switch seam: flip the symlink, stamp the hysteresis clock,
+   * reset the escalation counter, notify, re-render. Every trigger —
+   * poll, 429 escalation, /uswitch — applies switches through this.
+   */
+  function switchTo(label: string, detail: string, trigger: string): void {
+    store.setCurrent(label, root);
+    const state = store.readState(root);
+    state.lastSwitchAt = Date.now();
+    store.writeState(state, root);
+    fail429 = 0;
+    notify(`zai key -> ${label} (${detail}) [${trigger}]`);
+    renderStatus();
+  }
+
   async function pollAll(): Promise<void> {
     if (polling) return;
     polling = true;
     try {
-      const state = store.readState(root);
-      state.keys ??= {};
-      const next = new Map<string, KeyQuota>();
       for (const label of store.readKeyLabels(root)) {
-        const key = store.readKey(label, root);
-        if (!key) continue;
-        const q = await fetchQuota(key, label, monitorBase);
-        const prev = quotas.get(label);
-        // transient monitor failures keep the last-known quota
-        next.set(label, q.transient && prev?.ok ? prev : q);
-
-        const ks = state.keys[label] ?? {};
-        if (q.ok) {
-          ks.lastQuota = q;
-          ks.lastPolledAt = Date.now();
-          ks.deadUntil =
-            (q.used5h ?? 0) >= DEFAULT_POLICY.exhaustedPct ? q.reset5h : undefined;
-        } else if (!q.transient) {
-          // permanent key failure: bench it for half an hour
-          ks.deadUntil = Date.now() + 30 * 60_000;
-        }
-        state.keys[label] = ks;
+        if (!store.readKey(label, root)) continue;
+        await refreshQuota(label);
         await new Promise((r) => setTimeout(r, 250));
       }
-      quotas = next;
-      state.active = store.readCurrent(root);
-      store.writeState(state, root);
       renderStatus();
       await maybeRotate("poll");
     } finally {
@@ -108,19 +129,12 @@ export default function ultraswitch(pi: ExtensionAPI) {
     const active = store.readCurrent(root);
     if (!active) return;
     const state = store.readState(root);
-    const now = Date.now();
-    const decision = pickTarget(quotas, state.keys ?? {}, active, now, state.lastSwitchAt ?? 0);
+    const decision = pickTarget(quotas, state.keys ?? {}, active, Date.now(), state.lastSwitchAt ?? 0);
     if (!decision || decision.label === active) return;
 
-    store.setCurrent(decision.label, root);
-    state.active = decision.label;
-    state.lastSwitchAt = now;
-    store.writeState(state, root);
-    fail429 = 0;
     const q = quotas.get(decision.label);
     const usage = q?.ok ? `, ${q.used5h ?? "?"}%/5h` : "";
-    notify(`zai key -> ${decision.label} (${decision.reason}${usage}) [${trigger}]`);
-    renderStatus();
+    switchTo(decision.label, `${decision.reason}${usage}`, trigger);
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -157,13 +171,9 @@ export default function ultraswitch(pi: ExtensionAPI) {
     escalating = true;
     try {
       const active = store.readCurrent(root);
-      const key = active ? store.readKey(active, root) : null;
-      if (!active || !key) return;
-      const q = await fetchQuota(key, active, monitorBase);
-      if (q.ok) {
-        quotas.set(active, q);
-        await maybeRotate("429");
-      }
+      if (!active) return;
+      await refreshQuota(active);
+      await maybeRotate("429");
     } finally {
       escalating = false;
     }
@@ -176,13 +186,13 @@ export default function ultraswitch(pi: ExtensionAPI) {
     const lines: string[] = [];
     for (const label of store.readKeyLabels(root)) {
       const q = quotas.get(label);
-      const ks = state.keys?.[label];
+      const dead = state.keys?.[label]?.deadUntil;
+      const benched = dead !== undefined && dead > now ? " · benched" : "";
       let desc: string;
       if (!q) desc = "not polled yet";
       else if (!q.ok) desc = q.error ?? "no data";
-      else desc = `${q.level ?? "?"} · ${q.used5h ?? "?"}%/5h · ${q.usedWeekly ?? "?"}%/wk · reset ${fmtReset(q.reset5h)}`;
-      const dead = ks?.deadUntil && ks.deadUntil > now ? " · benched" : "";
-      lines.push(`${label === active ? "▶ " : "  "}${label}: ${desc}${dead}`);
+      else desc = `${q.level ?? "?"} · ${fmtQuota(q)}`;
+      lines.push(`${label === active ? "▶ " : "  "}${label}: ${desc}${benched}`);
     }
     if (lines.length === 0) lines.push("no keys — /uswitch add <label>");
     return lines;
@@ -194,26 +204,22 @@ export default function ultraswitch(pi: ExtensionAPI) {
   }
 
   async function cmdNext(ctx: ExtensionContext): Promise<void> {
+    // capture the active key before polling: the poll itself may rotate
+    // (exhausted/benched active key), and that switch already reported —
+    // forcing a second one on top of it would undo the poll's choice
+    const before = store.readCurrent(root);
     await pollAll();
     const active = store.readCurrent(root);
+    if (!active) return;
+    if (active !== before) return;
     const state = store.readState(root);
-    const now = Date.now();
-    const candidates = [...quotas.entries()]
-      .filter(([label, q]) => label !== active && isAvailable(q, state.keys?.[label], now))
-      .sort((a, b) => (a[1].used5h ?? 0) - (b[1].used5h ?? 0));
-    if (active && candidates.length === 0) {
-      notify("no other available key", "warning");
+    const pick = pickNext(quotas, state.keys ?? {}, active, Date.now());
+    if (!pick) {
+      notify("already on the best available key", "info");
       return;
     }
-    const target = candidates[0]?.[0];
-    if (!target || !active) return;
-    store.setCurrent(target, root);
-    state.active = target;
-    state.lastSwitchAt = now;
-    store.writeState(state, root);
-    const q = quotas.get(target);
-    notify(`zai key -> ${target} (${q?.used5h ?? "?"}%/5h) [manual]`);
-    renderStatus();
+    const q = quotas.get(pick.label);
+    switchTo(pick.label, `${q?.used5h ?? "?"}%/5h`, "manual");
   }
 
   async function cmdUse(label: string, ctx: ExtensionContext): Promise<void> {
@@ -221,12 +227,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
       notify(`no key file '${label}' in ${root}/keys/`, "warning");
       return;
     }
-    store.setCurrent(label, root);
-    const state = store.readState(root);
-    state.active = label;
-    state.lastSwitchAt = Date.now();
-    store.writeState(state, root);
-    notify(`zai key -> ${label} [manual]`);
+    switchTo(label, "selected", "manual");
     await pollAll();
   }
 
@@ -237,7 +238,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
     }
     let label = (labelArg ?? "").trim();
     if (!label) label = (await ctx.ui.input("Key label (personal, work, sub3, ...):", "")) ?? "";
-    if (!label || !/^[a-zA-Z0-9._-]+$/.test(label) || label === "." || label === "..") {
+    if (!label || !/^[a-zA-Z0-9._-]+$/.test(label) || !store.validLabel(label)) {
       notify("invalid label (letters, digits, dot, dash, underscore)", "warning");
       return;
     }
@@ -276,7 +277,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
   pi.registerCommand("uswitch", {
     description: "GLM Coding Plan keys: status / next / use <label> / add",
     getArgumentCompletions: (prefix: string) => {
-      const options = ["status", "next", "add", ...store.readKeyLabels(root)];
+      const options = ["status", "next", "use", "add", ...store.readKeyLabels(root)];
       return options
         .filter((o) => o.startsWith(prefix))
         .map((o) => ({ value: o, label: o }));

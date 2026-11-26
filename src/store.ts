@@ -1,10 +1,17 @@
 /**
- * Key store shared with the `zswap` CLI: ~/.pi/zai-keys/
+ * Key store shared by the Pi extension and the zswap CLI: ~/.pi/zai-keys/
  *
  *   keys/<label>   one API key per subscription (mode 600)
  *   current        symlink → keys/<label>; the models.json apiKey command
  *                  `!cat ~/.pi/zai-keys/current` resolves this per request
- *   state.json     rotation state shared by all Pi sessions (atomic writes)
+ *   state.json     rotation state: lastSwitchAt (hysteresis clock) and
+ *                  keys.<label>.deadUntil (bench markers). Read and written
+ *                  by both the extension and the CLI.
+ *
+ * Labels are path components here — every function that builds a path from
+ * a label rejects path separators and "."/".." (readKey returns null;
+ * setCurrent/writeKeyFile throw), so no caller can point `current` outside
+ * the keys directory.
  *
  * All functions take an injectable root for testing.
  */
@@ -25,20 +32,35 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
 export interface StoredKeyState {
+  /** epoch ms until which this key must not be selected */
   deadUntil?: number;
-  lastQuota?: unknown;
-  lastPolledAt?: number;
 }
 
 export interface StoredState {
   version: 1;
-  active?: string;
   lastSwitchAt?: number;
   keys?: Record<string, StoredKeyState>;
 }
 
 export function defaultRoot(): string {
   return process.env.PI_ULTRASWITCH_ROOT ?? join(homedir(), ".pi", "zai-keys");
+}
+
+export function validLabel(label: string): boolean {
+  return (
+    label.length > 0 &&
+    label !== "." &&
+    label !== ".." &&
+    !label.includes("/") &&
+    !label.includes("\\") &&
+    !label.includes("\0")
+  );
+}
+
+function assertLabel(label: string): void {
+  if (!validLabel(label)) {
+    throw new Error(`invalid key label: ${JSON.stringify(label)}`);
+  }
 }
 
 /** Non-empty key file labels, sorted. Symlinks and empty files are skipped. */
@@ -51,8 +73,9 @@ export function readKeyLabels(root: string = defaultRoot()): string[] {
     .sort();
 }
 
-/** Key material for a label, trimmed. null when missing/unreadable. */
+/** Key material for a label, trimmed. null when the label is invalid or the file is missing/unreadable. */
 export function readKey(label: string, root: string = defaultRoot()): string | null {
+  if (!validLabel(label)) return null;
   try {
     return readFileSync(join(root, "keys", label), "utf-8").trim();
   } catch {
@@ -69,8 +92,14 @@ export function readCurrent(root: string = defaultRoot()): string | null {
   }
 }
 
-/** Atomically point `current` at keys/<label> (symlink + rename, like ln -sfn). */
+/**
+ * Atomically point `current` at keys/<label>: a pid-suffixed tmp symlink
+ * renamed over the target, so a concurrent `!cat` reader never sees the
+ * link missing or half-written. (A plain `ln -sfn` unlinks before
+ * re-symlinking and leaves a window where `current` does not exist.)
+ */
 export function setCurrent(label: string, root: string = defaultRoot()): void {
+  assertLabel(label);
   const current = join(root, "current");
   const tmp = join(root, `.current.tmp.${process.pid}`);
   rmSync(tmp, { force: true });
@@ -87,6 +116,7 @@ export function readState(root: string = defaultRoot()): StoredState {
   }
 }
 
+/** Atomic write: tmp file + rename, safe against concurrent sessions. */
 export function writeState(state: StoredState, root: string = defaultRoot()): void {
   const path = join(root, "state.json");
   const tmp = `${path}.tmp.${process.pid}`;
@@ -94,8 +124,9 @@ export function writeState(state: StoredState, root: string = defaultRoot()): vo
   renameSync(tmp, path);
 }
 
-/** Persist a new key file (mode 600 on creation). Trailing newline is fine — Pi trims. */
+/** Persist a new key file (mode 600 on creation). The file holds the key trimmed, plus a newline; consumers trim. */
 export function writeKeyFile(label: string, key: string, root: string = defaultRoot()): void {
+  assertLabel(label);
   const dir = join(root, "keys");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, label), key.trim() + "\n", { mode: 0o600 });
