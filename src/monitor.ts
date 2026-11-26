@@ -5,7 +5,7 @@
  * Auth: the raw Coding Plan API key in the `authorization` header — NO
  * "Bearer" prefix (adding it fails auth, per Z.ai's own ZCode docs).
  *
- * Quirks verified live (see ~/.pi/zai-keys/research/zai-api-usage.md):
+ * Quirks verified live (see docs/zai-monitor-api-research.md):
  * - Errors arrive as HTTP 200 in a business envelope: check `success`,
  *   not the HTTP status.
  * - `percentage` is USED percent; remaining = 100 - percentage.

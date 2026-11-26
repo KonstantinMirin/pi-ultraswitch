@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseQuota } from "./monitor.ts";
+import { fetchQuota, parseQuota } from "./monitor.ts";
 
 /** The live response observed 2026-11-26 with a real Max-plan key. */
 const liveBody = {
@@ -82,4 +82,60 @@ test("non-object body fails transiently", () => {
   const q = parseQuota({} as never);
   assert.equal(q.ok, false);
   assert.equal(q.transient, true);
+});
+
+// --- fetchQuota wire contract (the app's only network edge) ---
+
+function withFetchStub<T>(stub: typeof fetch, fn: () => Promise<T>): Promise<T> {
+  const orig = globalThis.fetch;
+  globalThis.fetch = stub;
+  return fn().finally(() => {
+    globalThis.fetch = orig;
+  });
+}
+
+test("fetchQuota sends the bare key, no Bearer prefix, and never throws", async () => {
+  let seen: { url: string; headers: Record<string, string> } | undefined;
+  await withFetchStub(
+    (async (url: any, init: any) => {
+      seen = { url: String(url), headers: init.headers };
+      return new Response(JSON.stringify({ success: true, data: { level: "pro", limits: [] } }), {
+        status: 200,
+      });
+    }) as typeof fetch,
+    async () => {
+      const q = await fetchQuota("KEY-VALUE-1234567890", "test", "https://monitor.example");
+      assert.equal(q.ok, true);
+      assert.equal(q.level, "pro");
+    },
+  );
+  assert.ok(seen, "fetch was not called");
+  assert.equal(seen!.url, "https://monitor.example/api/monitor/usage/quota/limit");
+  assert.equal(seen!.headers["authorization"], "KEY-VALUE-1234567890");
+  assert.equal(seen!.headers["accept"], "application/json");
+});
+
+test("fetchQuota: unparseable body comes back transient, without throwing", async () => {
+  await withFetchStub(
+    (async () => new Response("<html>gateway error</html>", { status: 502 })) as typeof fetch,
+    async () => {
+      const q = await fetchQuota("KEY", "test", "https://monitor.example");
+      assert.equal(q.ok, false);
+      assert.equal(q.transient, true);
+    },
+  );
+});
+
+test("fetchQuota: a rejected fetch comes back transient, without throwing", async () => {
+  await withFetchStub(
+    (async () => {
+      throw new Error("network down");
+    }) as typeof fetch,
+    async () => {
+      const q = await fetchQuota("KEY", "test", "https://monitor.example");
+      assert.equal(q.ok, false);
+      assert.equal(q.transient, true);
+      assert.match(q.error ?? "", /network down/);
+    },
+  );
 });

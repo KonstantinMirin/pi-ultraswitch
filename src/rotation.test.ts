@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_POLICY, isAvailable, pickTarget, type KeyQuota } from "./rotation.ts";
+import {
+  DEFAULT_POLICY,
+  isAvailable,
+  nextBench,
+  pickNext,
+  pickTarget,
+  type KeyQuota,
+} from "./rotation.ts";
 
 const NOW = 1_000_000_000_000;
 const THEN = NOW - DEFAULT_POLICY.minIntervalMs - 1;
@@ -30,6 +37,16 @@ test("active is the least-used key: stay", () => {
 
 test("balance switch when gap clears hysteresis and interval elapsed", () => {
   const d = pickTarget(quotas(quota("a", 50), quota("b", 40)), {}, "a", NOW, THEN);
+  assert.deepEqual(d, { label: "b", reason: "balance" });
+});
+
+test("balance switch at exactly the hysteresis gap (boundary: >= switches)", () => {
+  const d = pickTarget(quotas(quota("a", 48), quota("b", 40)), {}, "a", NOW, THEN);
+  assert.deepEqual(d, { label: "b", reason: "balance" });
+});
+
+test("balance switch at exactly the elapsed interval (boundary: >= switches)", () => {
+  const d = pickTarget(quotas(quota("a", 50), quota("b", 10)), {}, "a", NOW, NOW - DEFAULT_POLICY.minIntervalMs);
   assert.deepEqual(d, { label: "b", reason: "balance" });
 });
 
@@ -69,4 +86,58 @@ test("isAvailable: exhausted threshold and unknown quota", () => {
   assert.equal(isAvailable(quota("a", 94), undefined, NOW), true);
   assert.equal(isAvailable(quota("a", 95), undefined, NOW), false);
   assert.equal(isAvailable(undefined, undefined, NOW), false);
+});
+
+// --- pickNext (forced variant for manual triggers) ---
+
+test("pickNext returns the least-used available key other than the active one", () => {
+  const pick = pickNext(quotas(quota("a", 10), quota("b", 40), quota("c", 30)), {}, "a", NOW);
+  assert.deepEqual(pick, { label: "c" });
+});
+
+test("pickNext breaks ties by label", () => {
+  const pick = pickNext(
+    quotas(quota("zeta", 30), quota("alpha", 30)),
+    {},
+    "other",
+    NOW,
+  );
+  assert.deepEqual(pick, { label: "alpha" });
+});
+
+test("pickNext returns null when only the active key is available", () => {
+  const pick = pickNext(quotas(quota("a", 10), quota("b", 40, false)), {}, "a", NOW);
+  assert.equal(pick, null);
+});
+
+test("pickNext skips benched keys", () => {
+  const pick = pickNext(
+    quotas(quota("a", 10), quota("b", 20), quota("c", 30)),
+    { b: { deadUntil: NOW + 60_000 } },
+    "a",
+    NOW,
+  );
+  assert.deepEqual(pick, { label: "c" });
+});
+
+// --- nextBench (pure bench transition) ---
+
+test("nextBench: exhausted quota benches until its reset time", () => {
+  const bench = nextBench(quota("a", 95), undefined, NOW);
+  assert.equal(bench, NOW + 3_600_000);
+});
+
+test("nextBench: below the threshold clears the bench", () => {
+  const bench = nextBench(quota("a", 94), NOW + 999_999, NOW);
+  assert.equal(bench, undefined);
+});
+
+test("nextBench: permanent failure benches for the policy duration", () => {
+  const bench = nextBench({ label: "a", ok: false, error: "code 401" }, undefined, NOW);
+  assert.equal(bench, NOW + DEFAULT_POLICY.permanentBenchMs);
+});
+
+test("nextBench: transient failure keeps the previous bench", () => {
+  const bench = nextBench({ label: "a", ok: false, transient: true, error: "unreachable" }, NOW + 123, NOW);
+  assert.equal(bench, NOW + 123);
 });
