@@ -1,0 +1,13 @@
+{
+  "name": "pi-ultraswitch",
+  "version": "0.1.0",
+  "description": "GLM Coding Plan multi-account key rotation for the Pi coding agent: balanced quota usage, live usage in the status bar, auto-failover on exhaustion.",
+  "type": "module",
+  "private": true,
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "scripts": {
+    "test": "node --test 'src/*.test.ts'"
+  }
+}
