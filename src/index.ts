@@ -26,6 +26,7 @@ import * as store from "./store.ts";
 
 const POLL_INTERVAL_MS = 90_000;
 const STATUS_ID = "zai";
+const monitorBase = process.env.PI_ULTRASWITCH_MONITOR_BASE ?? MONITOR_BASE;
 
 export default function ultraswitch(pi: ExtensionAPI) {
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -75,7 +76,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
       for (const label of store.readKeyLabels(root)) {
         const key = store.readKey(label, root);
         if (!key) continue;
-        const q = await fetchQuota(key, label, MONITOR_BASE);
+        const q = await fetchQuota(key, label, monitorBase);
         const prev = quotas.get(label);
         // transient monitor failures keep the last-known quota
         next.set(label, q.transient && prev?.ok ? prev : q);
@@ -158,7 +159,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
       const active = store.readCurrent(root);
       const key = active ? store.readKey(active, root) : null;
       if (!active || !key) return;
-      const q = await fetchQuota(key, active, MONITOR_BASE);
+      const q = await fetchQuota(key, active, monitorBase);
       if (q.ok) {
         quotas.set(active, q);
         await maybeRotate("429");
@@ -261,7 +262,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
       return;
     }
 
-    const q = await fetchQuota(key, label, MONITOR_BASE);
+    const q = await fetchQuota(key, label, monitorBase);
     if (!q.ok) {
       notify(`key rejected: ${q.error}`, "error");
       return;

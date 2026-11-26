@@ -38,7 +38,7 @@ export interface StoredState {
 }
 
 export function defaultRoot(): string {
-  return join(homedir(), ".pi", "zai-keys");
+  return process.env.PI_ULTRASWITCH_ROOT ?? join(homedir(), ".pi", "zai-keys");
 }
 
 /** Non-empty key file labels, sorted. Symlinks and empty files are skipped. */

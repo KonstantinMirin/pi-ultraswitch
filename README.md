@@ -30,7 +30,7 @@ Pi resolves the `zai` provider's API key on **every request** via the
 `!command` in `~/.pi/agent/models.json`:
 
 ```json
-{ "providers": { "zai": { "apiKey": "!cat /Users/konst/.pi/zai-keys/current" } } }
+{ "providers": { "zai": { "apiKey": "!cat ~/.pi/zai-keys/current" } } }
 ```
 
 Commands in models.json run at request time and are not cached, so flipping
@@ -39,10 +39,10 @@ subagents — on its next request, with no restarts. The extension flips that
 symlink; Pi's own 429 retry re-resolves the key, which is what makes the
 failover seamless.
 
-Key files (shared with the `zswap` CLI in `~/.pi/agent/bin`):
+Key files (shared with the `zswap` CLI in `bin/`):
 
 ```
-~/.pi/zai-keys/
+~/.pi/zai-keys/          (override with PI_ULTRASWITCH_ROOT)
   keys/<label>   one API key per subscription (mode 600)
   current        symlink → keys/<label>
   state.json     rotation state (atomic writes, shared by all sessions)
@@ -52,25 +52,34 @@ Usage data comes from `GET https://api.z.ai/api/monitor/usage/quota/limit`
 with the raw key in the `authorization` header (no `Bearer` prefix —
 adding one fails auth). The endpoint is undocumented in the public API
 reference but is what Z.ai's own ZCode client and web console use; the
-research brief with sources lives in `~/.pi/zai-keys/research/`.
+research brief with sources and the full error-code taxonomy lives in
+[`docs/zai-monitor-api-research.md`](docs/zai-monitor-api-research.md).
 
 ## Install
 
-1. This project: `~/projects/pi-ultraswitch`.
-2. Add to `~/.pi/agent/settings.json`:
+```bash
+pi install git:github.com/KonstantinMirin/pi-ultraswitch
+# or, for development against a checkout:
+pi install ~/projects/pi-ultraswitch
+# or from npm once published:
+pi install npm:pi-ultraswitch
+```
 
-   ```json
-   { "extensions": ["/Users/konst/projects/pi-ultraswitch"] }
-   ```
+`zswap` (optional CLI companion) is in `bin/` — copy it anywhere on PATH.
 
-3. Add keys: `/uswitch add` inside Pi, or
+Then:
+
+1. Make sure the `models.json` apiKey entry from "How it works" is in
+   `~/.pi/agent/models.json`, and that there is **no** stored `zai`
+   credential in `~/.pi/agent/auth.json` (a stored credential outranks
+   models.json — run `/logout zai` once, and do not `/login zai` again).
+2. Add keys: `/uswitch add` inside Pi, or
    `pbpaste > ~/.pi/zai-keys/keys/<label>` from a shell.
-4. `/reload` in each running session (or restart).
+3. `/reload` in each running session (or restart).
 
-Requirements already in place: the `models.json` apiKey entry above, and
-**no** stored `zai` credential in `~/.pi/agent/auth.json` (a stored
-credential outranks models.json — run `/logout zai` once, and do not
-`/login zai` again).
+Configuration: `PI_ULTRASWITCH_ROOT` (keys directory, default
+`~/.pi/zai-keys`) and `PI_ULTRASWITCH_MONITOR_BASE`
+(default `https://api.z.ai`, which also serves China-bought keys).
 
 ## Notes and caveats
 
