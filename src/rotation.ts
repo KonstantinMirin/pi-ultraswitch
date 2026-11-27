@@ -25,15 +25,28 @@
 
 import type { KeyQuota } from "./monitor.ts";
 
+/** Provider part of an account id "provider/label". Unqualified labels
+ *  belong to the default (empty) provider, so bare-label callers keep
+ *  single-provider semantics. */
+function providerOf(account: string): string {
+  const slash = account.indexOf("/");
+  return slash === -1 ? "" : account.slice(0, slash);
+}
+
 export interface PolicyOptions {
   /** switch for balance when active.used - best.used >= this */
   hysteresisPct: number;
-  /** minimum ms between balance switches */
+  /** minimum ms between balance switches (within a provider) */
   minIntervalMs: number;
   /** used% at/above which a key counts as exhausted */
   exhaustedPct: number;
   /** how long a permanently-failed key is benched, in ms */
   permanentBenchMs: number;
+  /** minimum ms between CROSS-PROVIDER balance switches */
+  crossMinIntervalMs: number;
+  /** allow gap-driven cross-provider balance switches (tiered default: false —
+   *  cross switches happen on exhaustion only) */
+  crossBalance: boolean;
 }
 
 export const DEFAULT_POLICY: PolicyOptions = {
@@ -41,6 +54,8 @@ export const DEFAULT_POLICY: PolicyOptions = {
   minIntervalMs: 5 * 60_000,
   exhaustedPct: 95,
   permanentBenchMs: 30 * 60_000,
+  crossMinIntervalMs: 30 * 60_000,
+  crossBalance: false,
 };
 
 export interface KeyState {
@@ -52,13 +67,17 @@ export interface KeyState {
 }
 
 export interface RotationDecision {
-  label: string;
+  /** target account id "provider/label" (or a bare label) */
+  account: string;
   reason: "exhausted" | "balance";
+  /** true when the target is on a different provider than the active account */
+  cross?: boolean;
 }
 
 /** Forced variant of RotationDecision for manual triggers. */
 export interface ForcedPick {
-  label: string;
+  account: string;
+  cross?: boolean;
 }
 
 export function isAvailable(
@@ -73,20 +92,20 @@ export function isAvailable(
   return (quota.used5h ?? 0) < threshold;
 }
 
-/** Available keys ranked least-used first, label as tie-break. Shared by both pick variants. */
+/** Available accounts ranked least-used first, label as tie-break. Shared by both pick variants. */
 function rankAvailable(
   quotas: Map<string, KeyQuota>,
   states: Record<string, KeyState>,
   now: number,
   policy: PolicyOptions,
-): { label: string; used: number }[] {
-  const available: { label: string; used: number }[] = [];
-  for (const [label, quota] of quotas) {
-    if (isAvailable(quota, states[label], now, policy)) {
-      available.push({ label, used: quota.used5h ?? 0 });
+): { account: string; used: number }[] {
+  const available: { account: string; used: number }[] = [];
+  for (const [account, quota] of quotas) {
+    if (isAvailable(quota, states[account], now, policy)) {
+      available.push({ account, used: quota.used5h ?? 0 });
     }
   }
-  available.sort((a, b) => a.used - b.used || a.label.localeCompare(b.label));
+  available.sort((a, b) => a.used - b.used || a.account.localeCompare(b.account));
   return available;
 }
 
@@ -96,29 +115,54 @@ export function pickTarget(
   active: string,
   now: number,
   lastSwitchAt: number,
+  lastCrossAt: number = 0,
   policy: PolicyOptions = DEFAULT_POLICY,
 ): RotationDecision | null {
   const available = rankAvailable(quotas, states, now, policy);
   if (available.length === 0) return null;
+  const provider = providerOf(active);
+  const same = available.filter((k) => providerOf(k.account) === provider);
+  const cross = available.filter((k) => providerOf(k.account) !== provider);
 
   const activeQuota = quotas.get(active);
   const activeAvailable = isAvailable(activeQuota, states[active], now, policy);
+
   if (!activeAvailable) {
-    const best = available[0];
-    if (best.label === active) return null; // only usable key; stay
-    return { label: best.label, reason: "exhausted" };
+    // tier 1: the best other account on the active provider; tier 2 (only
+    // when the provider is dry): the best account on another provider
+    const best = same.find((k) => k.account !== active) ?? cross[0];
+    if (!best) return null;
+    const isCross = providerOf(best.account) !== provider;
+    return { account: best.account, reason: "exhausted", ...(isCross ? { cross: true } : {}) };
   }
 
-  const best = available[0];
-  const activeUsed = activeQuota?.used5h ?? 0;
-  const gap = activeUsed - best.used;
-  if (best.label !== active && gap >= policy.hysteresisPct && now - lastSwitchAt >= policy.minIntervalMs) {
-    return { label: best.label, reason: "balance" };
+  // active is available: balance within the provider
+  const bestSame = same.find((k) => k.account !== active);
+  if (bestSame) {
+    const activeUsed = activeQuota?.used5h ?? 0;
+    const gap = activeUsed - bestSame.used;
+    if (gap >= policy.hysteresisPct && now - lastSwitchAt >= policy.minIntervalMs) {
+      return { account: bestSame.account, reason: "balance" };
+    }
+  }
+
+  // optional cross-provider balancing — tiered default is off: cross
+  // switches happen on exhaustion only, so a conversation stays on one
+  // model unless the provider runs dry
+  if (policy.crossBalance && cross.length > 0) {
+    const activeUsed = activeQuota?.used5h ?? 0;
+    const gap = activeUsed - cross[0].used;
+    if (gap >= policy.hysteresisPct && now - lastCrossAt >= policy.crossMinIntervalMs) {
+      return { account: cross[0].account, reason: "balance", cross: true };
+    }
   }
   return null;
 }
 
-/** Best available key other than the active one, ignoring hysteresis and the interval. Null when there is none. */
+/** Best other available account for a manual trigger, ignoring hysteresis
+ *  and intervals — tiered like pickTarget: a same-provider account is
+ *  preferred; a cross-provider pick (flagged) happens only when the active
+ *  provider has nothing else. Null when there is none. */
 export function pickNext(
   quotas: Map<string, KeyQuota>,
   states: Record<string, KeyState>,
@@ -126,9 +170,12 @@ export function pickNext(
   now: number,
   policy: PolicyOptions = DEFAULT_POLICY,
 ): ForcedPick | null {
-  const available = rankAvailable(quotas, states, now, policy).filter((k) => k.label !== active);
+  const available = rankAvailable(quotas, states, now, policy).filter((k) => k.account !== active);
   if (available.length === 0) return null;
-  return { label: available[0].label };
+  const provider = providerOf(active);
+  const bestSame = available.find((k) => providerOf(k.account) === provider);
+  if (bestSame) return { account: bestSame.account };
+  return { account: available[0].account, cross: true };
 }
 
 /**

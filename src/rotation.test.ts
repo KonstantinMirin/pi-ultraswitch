@@ -27,7 +27,7 @@ test("single key: stay put", () => {
 
 test("active exhausted: switch immediately to least-used, no interval wait", () => {
   const d = pickTarget(quotas(quota("a", 99), quota("b", 30)), {}, "a", NOW, NOW);
-  assert.deepEqual(d, { label: "b", reason: "exhausted" });
+  assert.deepEqual(d, { account: "b", reason: "exhausted" });
 });
 
 test("active is the least-used key: stay", () => {
@@ -37,17 +37,17 @@ test("active is the least-used key: stay", () => {
 
 test("balance switch when gap clears hysteresis and interval elapsed", () => {
   const d = pickTarget(quotas(quota("a", 50), quota("b", 40)), {}, "a", NOW, THEN);
-  assert.deepEqual(d, { label: "b", reason: "balance" });
+  assert.deepEqual(d, { account: "b", reason: "balance" });
 });
 
 test("balance switch at exactly the hysteresis gap (boundary: >= switches)", () => {
   const d = pickTarget(quotas(quota("a", 48), quota("b", 40)), {}, "a", NOW, THEN);
-  assert.deepEqual(d, { label: "b", reason: "balance" });
+  assert.deepEqual(d, { account: "b", reason: "balance" });
 });
 
 test("balance switch at exactly the elapsed interval (boundary: >= switches)", () => {
   const d = pickTarget(quotas(quota("a", 50), quota("b", 10)), {}, "a", NOW, NOW - DEFAULT_POLICY.minIntervalMs);
-  assert.deepEqual(d, { label: "b", reason: "balance" });
+  assert.deepEqual(d, { account: "b", reason: "balance" });
 });
 
 test("no balance switch below the hysteresis gap", () => {
@@ -69,17 +69,17 @@ test("deadUntil benches a key", () => {
 
 test("expired deadUntil no longer benches", () => {
   const d = pickTarget(quotas(quota("a", 99), quota("b", 40)), { b: { deadUntil: NOW - 1 } }, "a", NOW, 0);
-  assert.deepEqual(d, { label: "b", reason: "exhausted" });
+  assert.deepEqual(d, { account: "b", reason: "exhausted" });
 });
 
 test("keys with failed quota are unavailable", () => {
   const d = pickTarget(quotas(quota("a", 10, false), quota("b", 40)), {}, "a", NOW, 0);
-  assert.deepEqual(d, { label: "b", reason: "exhausted" });
+  assert.deepEqual(d, { account: "b", reason: "exhausted" });
 });
 
 test("unknown active label switches to best available", () => {
   const d = pickTarget(quotas(quota("b", 40), quota("c", 30)), {}, "a", NOW, 0);
-  assert.deepEqual(d, { label: "c", reason: "exhausted" });
+  assert.deepEqual(d, { account: "c", reason: "exhausted" });
 });
 
 test("isAvailable: exhausted threshold and unknown quota", () => {
@@ -92,7 +92,7 @@ test("isAvailable: exhausted threshold and unknown quota", () => {
 
 test("pickNext returns the least-used available key other than the active one", () => {
   const pick = pickNext(quotas(quota("a", 10), quota("b", 40), quota("c", 30)), {}, "a", NOW);
-  assert.deepEqual(pick, { label: "c" });
+  assert.deepEqual(pick, { account: "c" });
 });
 
 test("pickNext breaks ties by label", () => {
@@ -102,7 +102,7 @@ test("pickNext breaks ties by label", () => {
     "other",
     NOW,
   );
-  assert.deepEqual(pick, { label: "alpha" });
+  assert.deepEqual(pick, { account: "alpha" });
 });
 
 test("pickNext returns null when only the active key is available", () => {
@@ -117,7 +117,7 @@ test("pickNext skips benched keys", () => {
     "a",
     NOW,
   );
-  assert.deepEqual(pick, { label: "c" });
+  assert.deepEqual(pick, { account: "c" });
 });
 
 // --- nextBench (pure bench transition) ---
@@ -163,7 +163,7 @@ test("nextBench benches a capped member at its cap until reset", () => {
 test("pickTarget moves off a capped-out active key immediately", () => {
   const states = { a: { maxPct: 30 } };
   const d = pickTarget(quotas(quota("a", 35), quota("b", 40)), states, "a", NOW, NOW);
-  assert.deepEqual(d, { label: "b", reason: "exhausted" });
+  assert.deepEqual(d, { account: "b", reason: "exhausted" });
 });
 
 test("pickNext skips a capped-out member", () => {

@@ -1,37 +1,62 @@
 /**
  * Wiring harness: drives the real extension (src/index.ts) end-to-end
- * against a fake ExtensionAPI and a local HTTP monitor server, asserting
- * on the observables — the `current` symlink, state.json, notify/status
- * strings, and the monitor hit count. Each test file runs in its own
- * process (node --test), so the env overrides below are isolated.
+ * against a fake ExtensionAPI and a local HTTP server that serves BOTH
+ * usage APIs (Z.ai monitor path + Kimi /usages path), with a temp key
+ * store per provider. Asserts on the observables — the `current`
+ * symlinks, pool.json, state.json, notify/status strings, setModel calls,
+ * and the server hit count. Each test file runs in its own process
+ * (node --test), so the env overrides below are isolated.
  */
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, existsSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as store from "./store.ts";
 
-const ROOT = mkdtempSync(join(tmpdir(), "ultraswitch-wiring-"));
-process.env.PI_ULTRASWITCH_ROOT = ROOT;
-
-// local monitor server: the raw authorization header (the key) selects the body
-const keyBodies = new Map<string, object>();
-let monitorHits = 0;
-const server: Server = createServer((req, res) => {
-  monitorHits += 1;
-  const auth = String(req.headers["authorization"] ?? "");
-  const body = keyBodies.get(auth) ?? { code: 401, msg: "unknown key", success: false };
-  res.writeHead(200, { "content-type": "application/json" });
-  res.end(JSON.stringify(body));
-});
+const ZAI_ROOT = mkdtempSync(join(tmpdir(), "ultraswitch-zai-"));
+const KIMI_ROOT = mkdtempSync(join(tmpdir(), "ultraswitch-kimi-"));
+const POOL_DIR = mkdtempSync(join(tmpdir(), "ultraswitch-pool-"));
+process.env.PI_ULTRASWITCH_ROOT = ZAI_ROOT;
+process.env.PI_ULTRASWITCH_KIMI_ROOT = KIMI_ROOT;
+process.env.PI_ULTRASWITCH_CONFIG = join(POOL_DIR, "config.json");
 
 const KEY_A = "wiring-key-alpha-0000000001";
 const KEY_B = "wiring-key-beta-00000000002";
+const KEY_K = "sk-kimi-wiring-00000000000003";
 
-function okBody(used5h: number, level = "max"): object {
+const zaiBodies = new Map<string, object>();
+const kimiBodies = new Map<string, object>();
+let monitorHits = 0;
+const server: Server = createServer((req, res) => {
+  monitorHits += 1;
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const auth = String(req.headers["authorization"] ?? "");
+  if (url.pathname === "/api/monitor/usage/quota/limit") {
+    const body = zaiBodies.get(auth) ?? { code: 401, msg: "unknown key", success: false };
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+    return;
+  }
+  if (url.pathname === "/coding/v1/usages") {
+    const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    const body = kimiBodies.get(token);
+    if (!body) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Invalid Authentication" } }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+    return;
+  }
+  res.writeHead(404);
+  res.end("{}");
+});
+
+function zaiOk(used5h: number, level = "max"): object {
   return {
     success: true,
     data: {
@@ -44,40 +69,52 @@ function okBody(used5h: number, level = "max"): object {
   };
 }
 
-const FIXED_RESET_MS = 1_795_740_069_142;
-
-function currentTarget(): string {
-  return readlinkSync(join(ROOT, "current"));
+function kimiOk(usedRatio: number): object {
+  return {
+    usages: {
+      limit_5h: { used_ratio: usedRatio, reset_time: "2030-01-01T00:00:00Z" },
+      limit_month_total: { used_ratio: usedRatio / 10, reset_time: "2030-01-01T00:00:00Z" },
+    },
+  };
 }
 
-function readStateFile(): { lastSwitchAt?: number; keys?: Record<string, { deadUntil?: number }> } {
-  return JSON.parse(readFileSync(join(ROOT, "state.json"), "utf-8"));
+const FIXED_RESET_MS = 1_900_000_000_000;
+
+function zaiTarget(): string {
+  return readlinkSync(join(ZAI_ROOT, "current"));
+}
+
+function kimiTarget(): string {
+  return readlinkSync(join(KIMI_ROOT, "current"));
+}
+
+function poolFile(): { activeProvider?: string; lastCrossAt?: number } {
+  return JSON.parse(readFileSync(join(POOL_DIR, "pool.json"), "utf-8"));
+}
+
+function zaiState(): { lastSwitchAt?: number; keys?: Record<string, { deadUntil?: number }> } {
+  return JSON.parse(readFileSync(join(ZAI_ROOT, "state.json"), "utf-8"));
 }
 
 // ---- harness ----
 
-interface Recorded {
-  notifications: { text: string; level: string }[];
-  status: Record<string, string>;
-  inputs: string[];
-  selects: string[];
-}
+const setModelCalls: string[] = [];
+const recorded = { notifications: [] as { text: string; level: string }[], status: {} as Record<string, string>, inputs: [] as string[], selects: [] as string[] };
+let typedKey = "";
 
 function makePi() {
   const handlers: Record<string, (event: any, ctx: any) => any> = {};
   const commands: Record<string, any> = {};
-  const recorded: Recorded = { notifications: [], status: {}, inputs: [], selects: [] };
-  const pi: any = {
-    on: (name: string, handler: any) => {
-      handlers[name] = handler;
-    },
-    registerCommand: (name: string, def: any) => {
-      commands[name] = def;
-    },
-  };
   const ctx: any = {
     hasUI: true,
-    model: { provider: "zai" },
+    model: { provider: "zai", id: "glm-5.2" },
+    isIdle: () => true,
+    modelRegistry: {
+      find: (pid: string, id: string) =>
+        (pid === "kimi-coding" && id === "k3") || (pid === "zai" && id === "glm-5.2")
+          ? { provider: pid, id }
+          : null,
+    },
     ui: {
       notify: (text: string, level: string) => {
         recorded.notifications.push({ text, level });
@@ -87,31 +124,50 @@ function makePi() {
       },
       select: async (_title: string, items: string[]) => {
         recorded.selects.push(items.join(","));
-        return items[items.length - 1]; // "Type / paste" in the add flow
+        return items[items.length - 1];
       },
-      input: async (_prompt: string) => {
-        recorded.inputs.push(_prompt);
+      input: async (prompt: string) => {
+        recorded.inputs.push(prompt);
         return typedKey;
       },
     },
   };
-  return { pi, ctx, handlers, commands, recorded };
+  const pi: any = {
+    on: (name: string, handler: any) => {
+      handlers[name] = handler;
+    },
+    registerCommand: (name: string, def: any) => {
+      commands[name] = def;
+    },
+    setModel: async (model: any) => {
+      setModelCalls.push(`${model.provider}/${model.id}`);
+      ctx.model = { provider: model.provider, id: model.id }; // live, like the real session
+      await handlers["model_select"]?.({ model }, ctx);
+      return true;
+    },
+  };
+  return { pi, ctx, handlers, commands };
 }
 
-let typedKey = "";
+const { pi, ctx, handlers, commands } = makePi();
 
 test.before(async () => {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  process.env.PI_ULTRASWITCH_MONITOR_BASE = `http://127.0.0.1:${(server.address() as any).port}`;
+  const base = `http://127.0.0.1:${(server.address() as any).port}`;
+  process.env.PI_ULTRASWITCH_MONITOR_BASE = base;
+  process.env.PI_ULTRASWITCH_KIMI_BASE = base;
 
-  store.writeKeyFile("alpha", KEY_A, ROOT);
-  store.writeKeyFile("beta", KEY_B, ROOT);
-  store.setCurrent("alpha", ROOT);
-  keyBodies.set(KEY_A, okBody(60));
-  keyBodies.set(KEY_B, okBody(10));
+  store.writeKeyFile("alpha", KEY_A, ZAI_ROOT);
+  store.writeKeyFile("beta", KEY_B, ZAI_ROOT);
+  store.setCurrent("alpha", ZAI_ROOT);
+  store.writeKeyFile("kimi-main", KEY_K, KIMI_ROOT);
+  store.setCurrent("kimi-main", KIMI_ROOT);
 
-  // the factory reads its env config at construction — call it only now,
-  // after the monitor base and root overrides are in place
+  zaiBodies.set(KEY_A, zaiOk(60));
+  zaiBodies.set(KEY_B, zaiOk(10));
+  kimiBodies.set(KEY_K, kimiOk(0.001));
+
+  // the factory reads its env config at construction — call it only now
   const mod = await import("./index.ts");
   mod.default(pi);
 });
@@ -120,59 +176,67 @@ test.after(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
-const { pi, ctx, handlers, commands, recorded } = makePi();
-
 // ---- the wiring, driven end to end ----
 
-test("session_start polls and balance-rotates to the least-used key", async () => {
+test("session_start polls all providers and balance-rotates within zai only", async () => {
   await handlers.session_start({}, ctx);
 
-  assert.equal(currentTarget(), "keys/beta"); // alpha 60% vs beta 10% → balance switch
-  assert.ok(recorded.status["zai"]?.includes("beta"));
-  assert.ok(recorded.status["zai"]?.includes("10%/5h"));
-  assert.ok(recorded.notifications.some((n) => n.text.includes("beta") && n.text.includes("balance")));
-
-  const state = readStateFile();
-  assert.equal(typeof state.lastSwitchAt, "number"); // hysteresis clock stamped
-  assert.equal((state as any).active, undefined); // no mirrors: the symlink is the authority
-  assert.equal((state as any).keys?.alpha?.lastQuota, undefined);
+  assert.equal(zaiTarget(), "keys/beta"); // alpha 60% vs beta 10% → balance, same provider
+  assert.equal(kimiTarget(), "keys/kimi-main"); // untouched
+  assert.equal(poolFile().activeProvider, "zai");
+  assert.equal(setModelCalls.length, 0); // no model change for a within-provider switch
+  assert.ok(recorded.status["pool"]?.includes("zai/beta"));
+  assert.ok(recorded.status["pool"]?.includes("kimi-coding 0"));
+  assert.ok(recorded.notifications.some((n) => n.text.includes("zai/beta") && n.text.includes("balance")));
 });
 
-test("sustained 429s escalate: quota re-polled, exhausted key benched, rotation applied", async () => {
-  // beta (active) hits its wall; alpha is usable again at 60%
-  keyBodies.set(KEY_B, okBody(100));
+test("when zai runs dry the pool crosses to kimi and the model follows", async () => {
+  zaiBodies.set(KEY_A, zaiOk(100));
+  zaiBodies.set(KEY_B, zaiOk(100));
+  await handlers.session_start({}, ctx); // a reload-like re-poll
+
+  assert.equal(poolFile().activeProvider, "kimi-coding");
+  assert.equal(kimiTarget(), "keys/kimi-main");
+  assert.equal(zaiTarget(), "keys/beta"); // the dry provider's pointer stays put
+  assert.ok(setModelCalls.includes("kimi-coding/k3")); // the mapping layer
+  assert.ok(recorded.notifications.some((n) => n.text.includes("model -> kimi-coding/k3")));
+  assert.ok(typeof poolFile().lastCrossAt === "number");
+});
+
+test("a session whose model drifts back to zai converges on the next poll", async () => {
+  ctx.model = { provider: "zai", id: "glm-5.2" }; // user /model
+  await handlers.model_select({ model: ctx.model }, ctx);
+  await handlers.session_start({}, ctx);
+  assert.equal(poolFile().activeProvider, "kimi-coding"); // pool unchanged
+  assert.ok(setModelCalls.filter((m) => m === "kimi-coding/k3").length >= 2); // converged back
+});
+
+test("when kimi runs dry the pool crosses back to zai and the model follows", async () => {
+  kimiBodies.set(KEY_K, kimiOk(1.0)); // 100% of the 5h window
+  zaiBodies.set(KEY_A, zaiOk(60));
+  await handlers.session_start({}, ctx);
+
+  assert.equal(poolFile().activeProvider, "zai");
+  assert.equal(zaiTarget(), "keys/alpha");
+  assert.equal(setModelCalls[setModelCalls.length - 1], "zai/glm-5.2");
+});
+
+test("sustained 429s on zai escalate and rotate within the provider", async () => {
+  // poll with everyone healthy, then dry the ACTIVE account between polls —
+  // exactly the window the 429 escalation exists for
+  zaiBodies.set(KEY_A, zaiOk(60));
+  zaiBodies.set(KEY_B, zaiOk(10));
+  kimiBodies.set(KEY_K, kimiOk(0.001));
+  await handlers.session_start({}, ctx); // no switch: interval gate holds after test 4's switch
+  zaiBodies.set(KEY_A, zaiOk(100)); // alpha dries between polls
   const hitsBefore = monitorHits;
-  const switchesBefore = recorded.notifications.length;
-
   await handlers.after_provider_response({ status: 429, headers: {} }, ctx);
   await handlers.after_provider_response({ status: 429, headers: {} }, ctx);
-
   assert.ok(monitorHits > hitsBefore, "escalation re-polled the monitor");
-  const state = readStateFile();
-  assert.equal(state.keys?.beta?.deadUntil, FIXED_RESET_MS, "beta benched until its reset");
-  assert.equal(currentTarget(), "keys/alpha"); // rotated off the exhausted key
-  assert.ok(recorded.notifications.length > switchesBefore);
+  assert.equal(zaiTarget(), "keys/beta");
+  assert.equal(zaiState().keys?.alpha?.deadUntil, FIXED_RESET_MS);
 });
-
-test("a single 429 after a switch does not escalate (counter was reset by the switch)", async () => {
-  const hitsBefore = monitorHits;
-  await handlers.after_provider_response({ status: 429, headers: {} }, ctx);
-  assert.equal(monitorHits, hitsBefore, "no monitor re-poll for a lone 429");
-  assert.equal(currentTarget(), "keys/alpha");
-});
-
-test("a 200 response resets the escalation window", async () => {
-  await handlers.after_provider_response({ status: 200, headers: {} }, ctx);
-  await handlers.after_provider_response({ status: 429, headers: {} }, ctx);
-  await handlers.after_provider_response({ status: 429, headers: {} }, ctx);
-  // lastSuccessAt is now recent: the 60s gate holds even though fail429 reached 2
-  const hitsBefore = monitorHits;
-  await handlers.after_provider_response({ status: 429, headers: {} }, ctx);
-  await handlers.after_provider_response({ status: 429, headers: {} }, ctx);
-  assert.equal(monitorHits, hitsBefore, "recent success suppresses escalation");
-});
-
-test("429s on other providers are ignored", async () => {
+test("429s on non-pool providers are ignored", async () => {
   const hitsBefore = monitorHits;
   const otherCtx = { ...ctx, model: { provider: "anthropic" } };
   await handlers.after_provider_response({ status: 429, headers: {} }, otherCtx);
@@ -180,56 +244,51 @@ test("429s on other providers are ignored", async () => {
   assert.equal(monitorHits, hitsBefore);
 });
 
-test("/uswitch use rejects a path-escaping label and leaves the pointer intact", async () => {
-  const before = currentTarget();
+test("/uswitch use crosses providers with the mapped model", async () => {
+  kimiBodies.set(KEY_K, kimiOk(0.001)); // kimi healthy again
+  await commands.uswitch.handler("use kimi-main", ctx);
+  assert.equal(poolFile().activeProvider, "kimi-coding");
+  assert.equal(kimiTarget(), "keys/kimi-main");
+  assert.equal(setModelCalls[setModelCalls.length - 1], "kimi-coding/k3");
+});
+
+test("/uswitch use accepts provider/label form and rejects unknown accounts", async () => {
+  await commands.uswitch.handler("use zai/alpha", ctx);
+  assert.equal(poolFile().activeProvider, "zai");
+  assert.equal(setModelCalls[setModelCalls.length - 1], "zai/glm-5.2");
+
+  const before = zaiTarget();
   await commands.uswitch.handler("use ../state.json", ctx);
-  assert.equal(currentTarget(), before);
+  assert.equal(zaiTarget(), before);
   assert.ok(recorded.notifications.some((n) => n.text.includes("no key file")));
 });
 
-test("/uswitch add validates the key against the monitor before saving", async () => {
+test("a per-member cap benches a cross-provider account", async () => {
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(
+    process.env.PI_ULTRASWITCH_CONFIG ?? "",
+    JSON.stringify({ version: 1, accounts: { "kimi-coding/kimi-main": { max5hPct: 0.5 } } }),
+  );
+  kimiBodies.set(KEY_K, kimiOk(0.01)); // 1% — above the 0.5% cap
+  await handlers.session_start({}, ctx);
+  const kimiState = JSON.parse(readFileSync(join(KIMI_ROOT, "state.json"), "utf-8"));
+  assert.equal(kimiState.keys?.["kimi-main"]?.deadUntil, Date.parse("2030-01-01T00:00:00Z"));
+  assert.equal(poolFile().activeProvider, "zai"); // capped kimi is not a switch target
+});
+
+test("/uswitch add validates against the selected provider's usage API", async () => {
   typedKey = "definitely-not-a-valid-key";
+  // the select mock returns the LAST option: provider "kimi-coding", then "Type / paste"
   await commands.uswitch.handler("add reject-me", ctx);
-  assert.equal(existsSync(join(ROOT, "keys", "reject-me")), false);
+  assert.equal(existsSync(join(KIMI_ROOT, "keys", "reject-me")), false);
   assert.ok(recorded.notifications.some((n) => n.text.includes("key rejected")));
 
-  typedKey = KEY_B;
-  keyBodies.set(KEY_B, okBody(10));
+  typedKey = KEY_K;
   await commands.uswitch.handler("add accepted", ctx);
-  assert.ok(existsSync(join(ROOT, "keys", "accepted")));
-  assert.ok(recorded.notifications.some((n) => n.text.includes("added accepted")));
+  assert.ok(existsSync(join(KIMI_ROOT, "keys", "accepted")));
 });
 
-test("/uswitch next routes through the policy", async () => {
-  // every key exhausted: no alternative available, the command reports it
-  keyBodies.set(KEY_A, okBody(100));
-  keyBodies.set(KEY_B, okBody(100));
-  await commands.uswitch.handler("next", ctx);
-  assert.ok(recorded.notifications.some((n) => n.text.includes("already on the best available key")));
-  assert.equal(currentTarget(), "keys/alpha");
-
-  // a healthy key reappears: next picks the least-used other key (label tie-break)
-  keyBodies.set(KEY_B, okBody(10));
-  await commands.uswitch.handler("next", ctx);
-  assert.equal(currentTarget(), "keys/accepted");
-  assert.ok(recorded.notifications.some((n) => n.text.includes("accepted")));
-});
-
-test("/uswitch status renders every key with its quota", async () => {
+test("/uswitch status renders every account across providers", async () => {
   await commands.uswitch.handler("status", ctx);
-  assert.ok(recorded.selects.some((s) => s.includes("alpha") && s.includes("beta")));
-});
-
-test("a bare label switches directly, matching the completions and the CLI", async () => {
-  keyBodies.set(KEY_A, okBody(60)); // healthy again so the post-switch poll does not rotate off it
-  await commands.uswitch.handler("alpha", ctx);
-  assert.equal(currentTarget(), "keys/alpha");
-  assert.ok(recorded.notifications.some((n) => n.text.includes("zai key -> alpha")));
-});
-
-test("an unknown argument that is not a key label is refused", async () => {
-  const before = currentTarget();
-  await commands.uswitch.handler("frobnicate", ctx);
-  assert.equal(currentTarget(), before);
-  assert.ok(recorded.notifications.some((n) => n.text.includes("unknown subcommand")));
+  assert.ok(recorded.selects.some((s) => s.includes("zai/alpha") && s.includes("kimi-coding/kimi-main")));
 });

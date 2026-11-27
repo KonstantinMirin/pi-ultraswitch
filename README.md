@@ -1,70 +1,118 @@
 # pi-ultraswitch
 
-GLM Coding Plan multi-account key rotation for the
+Multi-provider, multi-account key rotation for the
 [Pi coding agent](https://github.com/earendil-works/pi-coding-agent): loop
-through N Z.AI subscriptions, keep their quota evenly used, see live usage
-in the status bar, and fail over automatically when a window runs out.
+through the usage windows of your Z.AI (GLM) and Kimi (Moonshot) coding-plan
+subscriptions, keep their quota evenly used within a provider, cross over
+when a provider runs dry — keeping the equivalent model — and see live
+usage in the status bar.
 
 ## What it does
 
-- **Status bar** — `zai: key-a · 28%/5h · 5%/wk · reset 01:41`, refreshed
-  every 90 seconds from Z.ai's usage monitor (one quota-free GET per key).
-- **`/uswitch`** — status table of all keys; `next` switches to the best
-  available key other than the current one (a forced pick — it is not a
-  balance operation); `use <label>` or a bare `/uswitch <label>` picks one;
-  `add` registers a new subscription (label + key, validated against the
-  monitor before saving; clipboard via `pbpaste` so the key is never
-  displayed).
-- **Even usage** — keys within 8 percentage points of each other stay
-  put; at 8 or more (`hysteresisPct`), and at least `minIntervalMs` (5 min)
-  after the last switch, rotation moves to the least-used key, so the
-  windows deplete together instead of one hitting the wall. The constants
-  live in `DEFAULT_POLICY` in `src/rotation.ts`.
-- **Exhaustion failover** — a key at ≥95% of its 5-hour window is benched
-  until its reset time and traffic moves immediately.
+- **Status bar** — `⇄ zai/key-a · 28%/5h · 5%/wk · reset 01:41 | kimi-coding 0%/5h`,
+  refreshed every 90 seconds from each provider's usage API (one
+  quota-free GET per account: Z.ai monitor, Kimi `/usages`).
+- **`/uswitch`** — status table of every account across providers; `next`
+  switches to the best available account other than the current one
+  (same-provider preferred — a forced pick, not a balance operation);
+  `use <label>` or a bare `/uswitch <label>` (or `provider/label`) picks
+  one, crossing providers when needed; `add` registers a new key against
+  the provider's usage API before saving.
+- **Even usage within a provider** — keys within 8 percentage points of each
+  other stay put; at 8 or more (`hysteresisPct`), and at least `minIntervalMs`
+  (5 min) after the last switch, rotation moves to the least-used key, so
+  the windows deplete together instead of one hitting the wall. Same-model
+  switching is invisible.
+- **Tiered cross-provider switching** — when the active provider has no
+  available account (all exhausted, benched, or capped), the pool crosses
+  to the other provider's best account AND remaps the model via the mapping
+  layer — `pi.setModel` lands every session on the equivalent model. Long
+  cooldown; gap-driven cross-switching is off by default (`crossBalance`),
+  because a model change mid-conversation is expensive. In-flight turns
+  are never disturbed (the switch applies to the next request).
 - **Per-member caps** — `~/.pi/ultraswitch/config.json` can cap any
   account's 5-hour window (e.g. `"zai/zai-postindustria":
   { "max5hPct": 50 }`): at the cap the account is benched until the
   window resets, using the same mechanics as exhaustion. Edits apply on
   the next poll, no reload needed.
-- **Sustained-429 escalation** — transient 429s (Z.ai code 1302:
-  per-account concurrency) are left to Pi's built-in backoff retry. Only
-  repeated failures with no recent success trigger a quota re-poll and a
-  possible rotation. Reset info lives in quota data, not in 429 bodies.
+- **Sustained-429 escalation** — transient 429s (per-account concurrency)
+  are left to Pi's built-in backoff retry. Only repeated failures with no
+  recent success trigger a quota re-poll and a possible rotation. Reset
+  info lives in quota data, not in 429 bodies.
 
 ## How it works
 
-Pi resolves the `zai` provider's API key on **every request** via the
-`!command` in `~/.pi/agent/models.json`:
+Pi resolves each provider's API key on **every request** via the
+`!command` entries in `~/.pi/agent/models.json`:
 
 ```json
-{ "providers": { "zai": { "apiKey": "!cat ~/.pi/zai-keys/current" } } }
+{
+  "providers": {
+    "zai": { "apiKey": "!cat ~/.pi/zai-keys/current" },
+    "kimi-coding": { "apiKey": "!cat ~/.pi/kimi-keys/current" }
+  }
+}
 ```
 
 Commands in models.json run at request time and are not cached, so flipping
-the `current` symlink switches **every** Pi session — running, new, and
-subagents — on its next request, with no restarts. The extension flips that
-symlink; Pi's own 429 retry re-resolves the key, which is what makes the
-failover seamless.
+a `current` symlink switches **every** Pi session — running, new, and
+subagents — on its next request, with no restarts. The extension flips
+those symlinks; Pi's own 429 retry re-resolves the key, which is what makes
+within-provider failover seamless.
 
-Key store, shared by the extension and the `zswap` CLI (one implementation:
-the CLI is a thin launcher over `src/cli.ts`):
+Cross-provider switches also move the model: the extension calls
+`pi.setModel` with the mapped equivalent (guarded by `isIdle`, so a running
+turn is never disturbed — the change applies from the next request), and
+each session converges on the pool's active provider within one poll.
+
+Key stores, one per provider (`src/cli.ts` and the extension share the same
+store implementation):
 
 ```
-~/.pi/zai-keys/          (override with PI_ULTRASWITCH_ROOT)
+~/.pi/zai-keys/          PI_ULTRASWITCH_ROOT
+~/.pi/kimi-keys/         PI_ULTRASWITCH_KIMI_ROOT
   keys/<label>   one API key per subscription (mode 600)
   current        symlink → keys/<label>
-  state.json     rotation state — lastSwitchAt (hysteresis clock) and
-                 keys.<label>.deadUntil (bench markers); read and written
-                 by both the extension and the CLI (atomic writes)
+  state.json     within-provider rotation state — lastSwitchAt (hysteresis
+                 clock) and keys.<label>.deadUntil (bench markers)
+
+~/.pi/ultraswitch/       PI_ULTRASWITCH_CONFIG
+  config.json    pool config: member caps, provider list, model mappings
+  pool.json      active provider + cross-switch clock
 ```
 
-Usage data comes from `GET https://api.z.ai/api/monitor/usage/quota/limit`
-with the raw key in the `authorization` header (no `Bearer` prefix —
-adding one fails auth). The endpoint is undocumented in the public API
-reference but is what Z.ai's own ZCode client and web console use; the
-research brief with sources and the full error-code taxonomy lives in
-[`docs/zai-monitor-api-research.md`](docs/zai-monitor-api-research.md).
+Usage data — one quota-free GET per account, both undocumented but
+first-party (each is the endpoint the vendor's own client and web console
+use; research briefs with sources and the error-code taxonomies live in
+the links below):
+
+- Z.ai: `GET https://api.z.ai/api/monitor/usage/quota/limit` with the raw
+  key in the `authorization` header (no `Bearer` prefix — adding one fails
+  auth). Research:
+  [`docs/zai-monitor-api-research.md`](docs/zai-monitor-api-research.md).
+- Kimi: `GET https://api.kimi.com/coding/v1/usages` with
+  `Authorization: Bearer <sk-kimi-…>` (the Bearer prefix is required).
+  Two response shapes coexist; both are parsed.
+
+## The model mapping layer
+
+`~/.pi/ultraswitch/config.json` may define equivalence pairs and
+per-provider defaults; built-in defaults cover the common case:
+
+```json
+{
+  "version": 1,
+  "mappings": { "zai/glm-5.2": "kimi-coding/k3" },
+  "providers": { "kimi-coding": { "defaultModel": "kimi-coding/k3.1-pro" } }
+}
+```
+
+Pairs are bidirectional (`zai/glm-5.2 ↔ kimi-coding/k3`, `zai/glm-5.3 ↔
+kimi-coding/k3.1-pro`). A cross switch resolves the session's current
+model through the pairs; an unmapped model falls back to the target
+provider's default. The resolved model is verified against Pi's registry
+before `setModel`; the thinking level carries over untouched (Pi clamps
+it to the new model's capabilities).
 
 ## Install
 
@@ -94,10 +142,11 @@ Then:
    the key file mode 600).
 3. `/reload` in each running session (or restart).
 
-Configuration: `PI_ULTRASWITCH_ROOT` (keys directory, default
-`~/.pi/zai-keys`), `PI_ULTRASWITCH_MONITOR_BASE`
-(default `https://api.z.ai`, which also serves China-bought keys), and
-`PI_ULTRASWITCH_CONFIG` (pool config, default
+Configuration: `PI_ULTRASWITCH_ROOT` (zai keys, default `~/.pi/zai-keys`),
+`PI_ULTRASWITCH_KIMI_ROOT` (kimi keys, default `~/.pi/kimi-keys`),
+`PI_ULTRASWITCH_MONITOR_BASE` (zai usage API, default `https://api.z.ai`),
+`PI_ULTRASWITCH_KIMI_BASE` (kimi usage API, default `https://api.kimi.com`),
+and `PI_ULTRASWITCH_CONFIG` (pool config, default
 `~/.pi/ultraswitch/config.json`).
 
 ## Per-member caps
@@ -121,32 +170,39 @@ the cap within a window, and `/uswitch` shows `(cap 50%)` next to it.
 
 - Multiple concurrent Pi sessions each run their own poll and may rotate;
   the symlink swap and state writes are atomic, hysteresis keeps flapping
-  low, and last-write-wins on state.json is benign.
+  low, and last-write-wins on the state files is benign.
 - Switching mid-conversation is safe (history is local); it only resets
-  the provider-side prompt cache — hence the hysteresis.
-- The monitor endpoint can itself rate-limit; poll failures are treated as
-  transient and keep the last-known quota.
+  the provider-side prompt cache — hence the hysteresis. Cross-provider
+  switching additionally changes the model; that is why it is tiered
+  (exhaustion-driven, long cooldown) rather than gap-driven.
+- An in-flight turn cannot be re-targeted: a cross switch applies from the
+  next request, and `setModel` is guarded by `isIdle`. A 429 mid-turn is
+  retried by Pi on the same provider; the turn after lands on the new one.
+- The usage endpoints can themselves rate-limit; poll failures are treated
+  as transient and keep the last-known quota.
 - Z.ai's 1302 is per-account concurrency: sustained parallel load is a
   legitimate reason to rotate (traffic spreads across accounts), transient
   bursts are not — hence the escalation tiering.
-- The monitor host is one global setting (`PI_ULTRASWITCH_MONITOR_BASE`,
-  default `https://api.z.ai`) applied to every key; there is no per-key
-  host. Both global and China-bought keys work on the default.
-- All keys must target the same endpoint; a China-endpoint provider would
-  need a separate models.json provider entry.
+- Each provider's usage host is one global setting for all its keys.
+  Z.ai's default host serves both global and China-bought keys; a Kimi
+  global account needs `PI_ULTRASWITCH_KIMI_BASE=https://api.kimi.ai`.
+- The `zswap` CLI manages the zai store only; cross-provider switching
+  lives in the extension (`/uswitch`).
 
 ## Development
 
 ```bash
-npm test   # node --test src/*.test.ts — 46 tests: parsing, wire contract,
-           # policy matrix, store, atomic-swap race, and the wiring harness
-           # (fake extension API + local HTTP monitor)
+npm test   # node --test src/*.test.ts — 66 tests: parsing (both usage
+           # APIs), wire contracts, policy matrix, pool state, model
+           # mapping, store, atomic-swap race, and the wiring harness
+           # (fake extension API + local HTTP servers for both providers)
 ```
 
-- `src/monitor.ts` — monitor API client + response parsing (pure parse +
-  fetch wrapper)
-- `src/rotation.ts` — the rotation policy: pickTarget/pickNext, bench
-  transitions — pure and clock-free
+- `src/monitor.ts` / `src/kimi.ts` — the two usage-API clients (pure
+  parsers + never-throwing fetch wrappers)
+- `src/rotation.ts` — the tiered rotation policy: pickTarget/pickNext,
+  bench transitions, per-member caps — pure and clock-free
+- `src/pool.ts` — provider registry, account ids, pool state, model mapping
 - `src/store.ts` — keys/current/state.json: the only fs boundary, with the
   label guard and the atomic swap
 - `src/index.ts` — extension wiring: events, commands, timers; every

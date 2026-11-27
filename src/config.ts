@@ -26,9 +26,25 @@ export interface AccountConfig {
   max5hPct?: number;
 }
 
+export interface ProviderConfig {
+  /** override the provider's keys directory */
+  root?: string;
+  /** override the provider's usage API base URL */
+  usageBase?: string;
+  /** fallback model "provider/model-id" for unmapped cross switches */
+  defaultModel?: string;
+}
+
 export interface PoolConfig {
   version: 1;
   accounts?: Record<string, AccountConfig>;
+  /** pool membership: absent = the default providers (zai + kimi-coding);
+   *  an explicit object enables exactly those providers */
+  providers?: Record<string, ProviderConfig>;
+  /** extra model equivalence pairs, bidirectional, over the defaults */
+  mappings?: Record<string, string>;
+  /** allow gap-driven cross-provider switches (default: exhaustion only) */
+  crossBalance?: boolean;
 }
 
 export function configPath(): string {
