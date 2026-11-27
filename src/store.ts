@@ -116,11 +116,17 @@ export function readState(root: string = defaultRoot()): StoredState {
   }
 }
 
-/** Atomic write: tmp file + rename, safe against concurrent sessions. */
+/** Atomic write: tmp file + rename, safe against concurrent sessions.
+ * Sanitized to the declared shape so legacy/unknown fields do not linger. */
 export function writeState(state: StoredState, root: string = defaultRoot()): void {
+  const sanitized: StoredState = {
+    version: 1,
+    lastSwitchAt: state.lastSwitchAt,
+    keys: state.keys,
+  };
   const path = join(root, "state.json");
   const tmp = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n");
+  writeFileSync(tmp, JSON.stringify(sanitized, null, 2) + "\n");
   renameSync(tmp, path);
 }
 
