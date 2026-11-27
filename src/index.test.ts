@@ -221,6 +221,7 @@ test("/uswitch status renders every key with its quota", async () => {
 });
 
 test("a bare label switches directly, matching the completions and the CLI", async () => {
+  keyBodies.set(KEY_A, okBody(60)); // healthy again so the post-switch poll does not rotate off it
   await commands.uswitch.handler("alpha", ctx);
   assert.equal(currentTarget(), "keys/alpha");
   assert.ok(recorded.notifications.some((n) => n.text.includes("zai key -> alpha")));
