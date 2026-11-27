@@ -306,6 +306,13 @@ export default function ultraswitch(pi: ExtensionAPI) {
         pool.activeProvider = pid;
         pool.lastCrossAt = Date.now();
         writePoolState(pool);
+        // keep the provider's pointer in step with the pool so the
+        // convergence does not fight the symlink on the next poll
+        const spec = specFor(pid);
+        if (spec) {
+          const label = store.readCurrent(spec.root);
+          if (label) store.setCurrent(label, spec.root);
+        }
         notify(`pool -> ${pid} (following your model choice)`);
         renderStatus();
       }

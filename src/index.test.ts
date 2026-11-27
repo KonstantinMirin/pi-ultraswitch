@@ -208,6 +208,7 @@ test("a user's /model choice of another pool provider steers the pool (and is no
   ctx.model = { provider: "zai", id: "glm-5.2" }; // user /model
   await handlers.model_select({ model: ctx.model }, ctx);
   assert.equal(poolFile().activeProvider, "zai"); // the pool followed the user
+  assert.ok(zaiTarget().startsWith("keys/"), "the symlink was updated too");
   assert.ok(recorded.notifications.some((n) => n.text.includes("following your model choice")));
   await handlers.session_start({}, ctx);
   assert.equal(poolFile().activeProvider, "zai"); // convergence keeps the user's choice
