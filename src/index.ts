@@ -120,8 +120,13 @@ export default function ultraswitch(pi: ExtensionAPI) {
     return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
 
+  function pct(v: number | undefined): string {
+    if (v === undefined) return "?";
+    return (Math.round(v * 10) / 10).toString();
+  }
+
   function fmtQuota(q: KeyQuota, longLabel: "wk" | "mo"): string {
-    return `${q.used5h ?? "?"}%/5h · ${q.usedWeekly ?? "?"}%/${longLabel} · reset ${fmtReset(q.reset5h)}`;
+    return `${pct(q.used5h)}%/5h · ${pct(q.usedWeekly)}%/${longLabel} · reset ${fmtReset(q.reset5h)}`;
   }
 
   function longLabelFor(pid: string): "wk" | "mo" {
@@ -141,7 +146,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
       const best = [...quotas.entries()]
         .filter(([account, quota]) => providerOf(account) === spec.id && quota.ok)
         .sort((a, b) => (a[1].used5h ?? 0) - (b[1].used5h ?? 0))[0];
-      if (best) others.push(`${spec.id} ${best[1].used5h ?? "?"}%/5h`);
+      if (best) others.push(`${spec.id} ${pct(best[1].used5h)}%/5h`);
     }
     return others.length > 0 ? `⇄ ${main} | ${others.join(" | ")}` : `⇄ ${main}`;
   }
