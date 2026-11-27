@@ -26,10 +26,12 @@ usage in the status bar.
 - **Tiered cross-provider switching** — when the active provider has no
   available account (all exhausted, benched, or capped), the pool crosses
   to the other provider's best account AND remaps the model via the mapping
-  layer — `pi.setModel` lands every session on the equivalent model. Long
-  cooldown; gap-driven cross-switching is off by default (`crossBalance`),
-  because a model change mid-conversation is expensive. In-flight turns
-  are never disturbed (the switch applies to the next request).
+  layer — every session lands on the equivalent model within one poll
+  cycle. Gap-driven cross-switching is off by default (`crossBalance`),
+  because a model change mid-conversation is expensive. Verified with live
+  sessions: an idle session follows within ≤90 s (model, thinking level,
+  footer); a session busy in a multi-turn task finishes that task on the
+  model it started with, untouched, and follows at its first idle poll.
 - **Per-member caps** — `~/.pi/ultraswitch/config.json` can cap any
   account's 5-hour window (e.g. `"zai/zai-postindustria":
   { "max5hPct": 50 }`): at the cap the account is benched until the
@@ -61,9 +63,10 @@ those symlinks; Pi's own 429 retry re-resolves the key, which is what makes
 within-provider failover seamless.
 
 Cross-provider switches also move the model: the extension calls
-`pi.setModel` with the mapped equivalent (guarded by `isIdle`, so a running
-turn is never disturbed — the change applies from the next request), and
-each session converges on the pool's active provider within one poll.
+`pi.setModel` with the mapped equivalent (idle-guarded, so a running task
+is never disturbed), and each session converges on the pool's active
+provider within one poll cycle (≤90 s). The worst case at a provider wall
+is a single 429-failed turn before the session crosses.
 
 Key stores, one per provider (`src/cli.ts` and the extension share the same
 store implementation):
@@ -175,9 +178,13 @@ the cap within a window, and `/uswitch` shows `(cap 50%)` next to it.
   the provider-side prompt cache — hence the hysteresis. Cross-provider
   switching additionally changes the model; that is why it is tiered
   (exhaustion-driven, long cooldown) rather than gap-driven.
-- An in-flight turn cannot be re-targeted: a cross switch applies from the
-  next request, and `setModel` is guarded by `isIdle`. A 429 mid-turn is
-  retried by Pi on the same provider; the turn after lands on the new one.
+- A running task — which may span many turns — finishes on the model it
+  started with; `setModel` is idle-guarded, so the session follows the pool
+  at its first idle poll. A 429 mid-task is retried by Pi on the same
+  provider; if the provider is dry, the worst case is one failed turn
+  before the session crosses. These convergence semantics were verified
+  with live tmux sessions (idle follow, mid-task flip, per-turn provider
+  sequence in the session file).
 - The usage endpoints can themselves rate-limit; poll failures are treated
   as transient and keep the last-known quota.
 - Z.ai's 1302 is per-account concurrency: sustained parallel load is a
