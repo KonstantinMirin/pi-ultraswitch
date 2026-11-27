@@ -77,9 +77,9 @@ test("keys with failed quota are unavailable", () => {
   assert.deepEqual(d, { account: "b", reason: "exhausted" });
 });
 
-test("unknown active label switches to best available", () => {
+test("an active label with no quota at all stays put — nothing was confirmed", () => {
   const d = pickTarget(quotas(quota("b", 40), quota("c", 30)), {}, "a", NOW, 0);
-  assert.deepEqual(d, { account: "c", reason: "exhausted" });
+  assert.equal(d, null);
 });
 
 test("isAvailable: exhausted threshold and unknown quota", () => {
@@ -142,7 +142,33 @@ test("nextBench: transient failure keeps the previous bench", () => {
   assert.equal(bench, NOW + 123);
 });
 
-// --- per-member caps (pool config) ---
+// --- transient-unknown active (monitor failures are not exhaustion) ---
+
+test("a transiently-unknown active account is not evidence of exhaustion — stay", () => {
+  const quotas = new Map<string, KeyQuota>([
+    ["zai/a", { label: "zai/a", ok: false, transient: true, error: "monitor unreachable" }],
+    ["kimi-coding/c", { label: "kimi-coding/c", ok: true, used5h: 5, reset5h: NOW + 3_600_000 }],
+  ]);
+  assert.equal(pickTarget(quotas, {}, "zai/a", NOW, 0), null);
+});
+
+test("a bench earned earlier still acts while the quota is transiently unknown", () => {
+  const quotas = new Map<string, KeyQuota>([
+    ["zai/a", { label: "zai/a", ok: false, transient: true, error: "monitor unreachable" }],
+    ["kimi-coding/c", { label: "kimi-coding/c", ok: true, used5h: 5, reset5h: NOW + 3_600_000 }],
+  ]);
+  const d = pickTarget(quotas, { "zai/a": { deadUntil: NOW + 60_000 } }, "zai/a", NOW, 0);
+  assert.deepEqual(d, { account: "kimi-coding/c", reason: "exhausted", cross: true });
+});
+
+test("a permanent failure of the active account still switches", () => {
+  const quotas = new Map<string, KeyQuota>([
+    ["zai/a", { label: "zai/a", ok: false, error: "invalid key (HTTP 401)" }],
+    ["kimi-coding/c", { label: "kimi-coding/c", ok: true, used5h: 5, reset5h: NOW + 3_600_000 }],
+  ]);
+  const d = pickTarget(quotas, {}, "zai/a", NOW, 0);
+  assert.deepEqual(d, { account: "kimi-coding/c", reason: "exhausted", cross: true });
+});
 
 test("a member cap lowers that member's threshold only", () => {
   // 49% is below a 50% cap, 50% is at it

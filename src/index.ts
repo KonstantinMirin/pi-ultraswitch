@@ -62,6 +62,10 @@ export default function ultraswitch(pi: ExtensionAPI) {
   let lastSuccessAt = 0;
   let escalating = false;
 
+  // the model ref of the last switch the extension itself performed — lets
+  // model_select distinguish our own setModel from a user's /model choice
+  let lastSelfSetRef: string | null = null;
+
   function specFor(pid: string): ProviderSpec | undefined {
     return specs.find((s) => s.id === pid);
   }
@@ -184,6 +188,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
       notify(`no model '${target}' to follow the pool switch to ${pid}`, "error");
       return false;
     }
+    lastSelfSetRef = target;
     const ok = await pi.setModel(model);
     if (!ok) {
       notify(`setModel(${target}) refused — auth not configured`, "error");
@@ -229,9 +234,15 @@ export default function ultraswitch(pi: ExtensionAPI) {
       }
       renderStatus();
       await maybeRotate("poll");
-      // convergence: this session's model follows the pool's provider
+      // convergence: this session's model follows the pool's provider —
+      // only for pool providers; a deliberate non-pool choice (e.g. an
+      // anthropic model) is left alone
       const pool = readPoolState();
-      if (currentModelRef && providerOf(currentModelRef) !== pool.activeProvider) {
+      if (
+        currentModelRef &&
+        specs.some((s) => s.id === providerOf(currentModelRef)) &&
+        providerOf(currentModelRef) !== pool.activeProvider
+      ) {
         await followProviderModel(pool.activeProvider);
       }
     } finally {
@@ -274,7 +285,26 @@ export default function ultraswitch(pi: ExtensionAPI) {
   });
 
   pi.on("model_select", async (event) => {
-    currentModelRef = `${event.model.provider}/${event.model.id}`;
+    const ref = `${event.model.provider}/${event.model.id}`;
+    currentModelRef = ref;
+    if (ref === lastSelfSetRef) {
+      lastSelfSetRef = null; // one-shot marker: consumed by our own switch
+      return;
+    }
+    // user steering: a /model (or Ctrl+P) choice of another pool provider
+    // moves the pool — every session follows the user's choice instead of
+    // "correcting" it back
+    const pid = event.model.provider;
+    if (specs.some((s) => s.id === pid)) {
+      const pool = readPoolState();
+      if (pool.activeProvider !== pid) {
+        pool.activeProvider = pid;
+        pool.lastCrossAt = Date.now();
+        writePoolState(pool);
+        notify(`pool -> ${pid} (following your model choice)`);
+        renderStatus();
+      }
+    }
   });
 
   pi.on("session_shutdown", async () => {

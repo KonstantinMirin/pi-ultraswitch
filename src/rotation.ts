@@ -128,6 +128,15 @@ export function pickTarget(
   const activeAvailable = isAvailable(activeQuota, states[active], now, policy);
 
   if (!activeAvailable) {
+    // A transiently-unknown active account is not evidence of exhaustion.
+    // Stay until the monitor confirms it: a permanent failure or an
+    // ok-but-exhausted poll benches the account (deadUntil), and a bench
+    // earned earlier still acts — only "the monitor cannot currently see
+    // this account and nothing was confirmed before" holds the decision.
+    const benched = states[active]?.deadUntil !== undefined && states[active]!.deadUntil! > now;
+    const unknown = activeQuota === undefined || ((!activeQuota.ok) && activeQuota.transient === true);
+    if (unknown && !benched) return null;
+
     // tier 1: the best other account on the active provider; tier 2 (only
     // when the provider is dry): the best account on another provider
     const best = same.find((k) => k.account !== active) ?? cross[0];

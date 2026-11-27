@@ -203,15 +203,33 @@ test("when zai runs dry the pool crosses to kimi and the model follows", async (
   assert.ok(typeof poolFile().lastCrossAt === "number");
 });
 
-test("a session whose model drifts back to zai converges on the next poll", async () => {
+test("a user's /model choice of another pool provider steers the pool (and is not corrected back)", async () => {
+  zaiBodies.set(KEY_A, zaiOk(60)); // zai has a healthy account again
   ctx.model = { provider: "zai", id: "glm-5.2" }; // user /model
   await handlers.model_select({ model: ctx.model }, ctx);
+  assert.equal(poolFile().activeProvider, "zai"); // the pool followed the user
+  assert.ok(recorded.notifications.some((n) => n.text.includes("following your model choice")));
   await handlers.session_start({}, ctx);
-  assert.equal(poolFile().activeProvider, "kimi-coding"); // pool unchanged
-  assert.ok(setModelCalls.filter((m) => m === "kimi-coding/k3").length >= 2); // converged back
+  assert.equal(poolFile().activeProvider, "zai"); // convergence keeps the user's choice
+});
+
+test("a non-pool model choice is respected, never fought", async () => {
+  ctx.model = { provider: "kimi-coding", id: "k3" }; // back on the pool
+  await handlers.model_select({ model: ctx.model }, ctx);
+  assert.equal(poolFile().activeProvider, "kimi-coding");
+  ctx.model = { provider: "anthropic", id: "claude-opus-5" }; // user picks a non-pool model
+  await handlers.model_select({ model: ctx.model }, ctx);
+  assert.equal(poolFile().activeProvider, "kimi-coding"); // no steering to anthropic
+  const setModelBefore = setModelCalls.length;
+  await handlers.session_start({}, ctx);
+  assert.equal(setModelCalls.length, setModelBefore); // convergence leaves it alone
 });
 
 test("when kimi runs dry the pool crosses back to zai and the model follows", async () => {
+  // user steers back to kimi while it is healthy
+  ctx.model = { provider: "kimi-coding", id: "k3" };
+  await handlers.model_select({ model: ctx.model }, ctx);
+  assert.equal(poolFile().activeProvider, "kimi-coding");
   kimiBodies.set(KEY_K, kimiOk(1.0)); // 100% of the 5h window
   zaiBodies.set(KEY_A, zaiOk(60));
   await handlers.session_start({}, ctx);
