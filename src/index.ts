@@ -21,7 +21,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execSync } from "node:child_process";
 import { fetchQuota, MONITOR_BASE, type KeyQuota } from "./monitor.ts";
-import { DEFAULT_POLICY, nextBench, pickNext, pickTarget } from "./rotation.ts";
+import { DEFAULT_POLICY, nextBench, pickNext, pickTarget, type KeyState } from "./rotation.ts";
+import { max5hPct } from "./config.ts";
 import * as store from "./store.ts";
 
 const POLL_INTERVAL_MS = 90_000;
@@ -32,6 +33,21 @@ export default function ultraswitch(pi: ExtensionAPI) {
   // set the env overrides before calling the factory
   const monitorBase = process.env.PI_ULTRASWITCH_MONITOR_BASE ?? MONITOR_BASE;
   const root = store.defaultRoot();
+
+  /** Per-member 5h cap from pool config, keyed "zai/<label>"; read fresh so
+   *  config edits apply on the next poll. */
+  function capFor(label: string): number | undefined {
+    return max5hPct(`zai/${label}`);
+  }
+
+  /** Policy input state: stored benches + composed caps. Never persisted. */
+  function statesWithCaps(keys: Record<string, store.StoredKeyState> | undefined): Record<string, KeyState> {
+    const out: Record<string, KeyState> = {};
+    for (const [label, ks] of Object.entries(keys ?? {})) {
+      out[label] = { deadUntil: ks.deadUntil, maxPct: capFor(label) };
+    }
+    return out;
+  }
 
   let timer: ReturnType<typeof setInterval> | undefined;
   let uiCtx: ExtensionContext | undefined;
@@ -89,7 +105,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
 
     const state = store.readState(root);
     state.keys ??= {};
-    state.keys[label] = { deadUntil: nextBench(fetched, state.keys[label]?.deadUntil, Date.now()) };
+    state.keys[label] = { deadUntil: nextBench(fetched, state.keys[label]?.deadUntil, Date.now(), DEFAULT_POLICY, capFor(label)) };
     store.writeState(state, root);
     return merged;
   }
@@ -129,7 +145,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
     const active = store.readCurrent(root);
     if (!active) return;
     const state = store.readState(root);
-    const decision = pickTarget(quotas, state.keys ?? {}, active, Date.now(), state.lastSwitchAt ?? 0);
+    const decision = pickTarget(quotas, statesWithCaps(state.keys), active, Date.now(), state.lastSwitchAt ?? 0);
     if (!decision || decision.label === active) return;
 
     const q = quotas.get(decision.label);
@@ -189,9 +205,10 @@ export default function ultraswitch(pi: ExtensionAPI) {
       const dead = state.keys?.[label]?.deadUntil;
       const benched = dead !== undefined && dead > now ? " · benched" : "";
       let desc: string;
+      const cap = capFor(label);
       if (!q) desc = "not polled yet";
       else if (!q.ok) desc = q.error ?? "no data";
-      else desc = `${q.level ?? "?"} · ${fmtQuota(q)}`;
+      else desc = `${q.level ?? "?"} · ${fmtQuota(q)}${cap !== undefined ? ` (cap ${cap}%)` : ""}`;
       lines.push(`${label === active ? "▶ " : "  "}${label}: ${desc}${benched}`);
     }
     if (lines.length === 0) lines.push("no keys — /uswitch add <label>");
@@ -213,7 +230,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
     if (!active) return;
     if (active !== before) return;
     const state = store.readState(root);
-    const pick = pickNext(quotas, state.keys ?? {}, active, Date.now());
+    const pick = pickNext(quotas, statesWithCaps(state.keys), active, Date.now());
     if (!pick) {
       notify("already on the best available key", "info");
       return;

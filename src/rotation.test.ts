@@ -141,3 +141,35 @@ test("nextBench: transient failure keeps the previous bench", () => {
   const bench = nextBench({ label: "a", ok: false, transient: true, error: "unreachable" }, NOW + 123, NOW);
   assert.equal(bench, NOW + 123);
 });
+
+// --- per-member caps (pool config) ---
+
+test("a member cap lowers that member's threshold only", () => {
+  // 49% is below a 50% cap, 50% is at it
+  assert.equal(isAvailable(quota("a", 49), { maxPct: 50 }, NOW), true);
+  assert.equal(isAvailable(quota("a", 50), { maxPct: 50 }, NOW), false);
+  // an uncapped sibling still uses the global threshold
+  assert.equal(isAvailable(quota("b", 50), undefined, NOW), true);
+  assert.equal(isAvailable(quota("b", 95), undefined, NOW), false);
+});
+
+test("nextBench benches a capped member at its cap until reset", () => {
+  const bench = nextBench(quota("a", 50), undefined, NOW, undefined, 50);
+  assert.equal(bench, NOW + 3_600_000);
+  const cleared = nextBench(quota("a", 49), NOW + 999, NOW, undefined, 50);
+  assert.equal(cleared, undefined);
+});
+
+test("pickTarget moves off a capped-out active key immediately", () => {
+  const states = { a: { maxPct: 30 } };
+  const d = pickTarget(quotas(quota("a", 35), quota("b", 40)), states, "a", NOW, NOW);
+  assert.deepEqual(d, { label: "b", reason: "exhausted" });
+});
+
+test("pickNext skips a capped-out member", () => {
+  const states = { b: { maxPct: 10 } };
+  const pick = pickNext(quotas(quota("a", 20), quota("b", 15)), states, "a", NOW);
+  assert.equal(pick, null);
+  const pick2 = pickNext(quotas(quota("a", 20), quota("b", 15), quota("c", 30)), { b: { maxPct: 10 }, c: { maxPct: 10 } }, "a", NOW);
+  assert.equal(pick2, null);
+});

@@ -22,6 +22,11 @@ in the status bar, and fail over automatically when a window runs out.
   live in `DEFAULT_POLICY` in `src/rotation.ts`.
 - **Exhaustion failover** — a key at ≥95% of its 5-hour window is benched
   until its reset time and traffic moves immediately.
+- **Per-member caps** — `~/.pi/ultraswitch/config.json` can cap any
+  account's 5-hour window (e.g. `"zai/zai-postindustria":
+  { "max5hPct": 50 }`): at the cap the account is benched until the
+  window resets, using the same mechanics as exhaustion. Edits apply on
+  the next poll, no reload needed.
 - **Sustained-429 escalation** — transient 429s (Z.ai code 1302:
   per-account concurrency) are left to Pi's built-in backoff retry. Only
   repeated failures with no recent success trigger a quota re-poll and a
@@ -90,8 +95,27 @@ Then:
 3. `/reload` in each running session (or restart).
 
 Configuration: `PI_ULTRASWITCH_ROOT` (keys directory, default
-`~/.pi/zai-keys`) and `PI_ULTRASWITCH_MONITOR_BASE`
-(default `https://api.z.ai`, which also serves China-bought keys).
+`~/.pi/zai-keys`), `PI_ULTRASWITCH_MONITOR_BASE`
+(default `https://api.z.ai`, which also serves China-bought keys), and
+`PI_ULTRASWITCH_CONFIG` (pool config, default
+`~/.pi/ultraswitch/config.json`).
+
+## Per-member caps
+
+`~/.pi/ultraswitch/config.json`:
+
+```json
+{
+  "version": 1,
+  "accounts": {
+    "zai/zai-postindustria": { "max5hPct": 50 }
+  }
+}
+```
+
+An account's `max5hPct` replaces the global exhausted threshold (95%)
+for that account only: ultraswitch will not route traffic to it beyond
+the cap within a window, and `/uswitch` shows `(cap 50%)` next to it.
 
 ## Notes and caveats
 

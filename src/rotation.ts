@@ -46,6 +46,9 @@ export const DEFAULT_POLICY: PolicyOptions = {
 export interface KeyState {
   /** epoch ms until which this key must not be selected */
   deadUntil?: number;
+  /** per-account cap on the 5h window's used percentage. Input-only: composed
+   *  from pool config by the wiring, never persisted. Unset = policy default. */
+  maxPct?: number;
 }
 
 export interface RotationDecision {
@@ -66,7 +69,8 @@ export function isAvailable(
 ): boolean {
   if (!quota || !quota.ok) return false;
   if (state?.deadUntil !== undefined && state.deadUntil > now) return false;
-  return (quota.used5h ?? 0) < policy.exhaustedPct;
+  const threshold = state?.maxPct !== undefined ? state.maxPct : policy.exhaustedPct;
+  return (quota.used5h ?? 0) < threshold;
 }
 
 /** Available keys ranked least-used first, label as tie-break. Shared by both pick variants. */
@@ -130,7 +134,8 @@ export function pickNext(
 /**
  * Pure bench transition: the next deadUntil for a key, given its latest
  * quota and previous bench.
- * - ok and ≥ exhausted → bench until the window's reset time
+ * - ok and at/above the account's effective threshold (maxPct, else
+ *   exhaustedPct) → bench until the window's reset time
  * - ok and below → clear the bench
  * - transient monitor failure → keep the previous bench
  * - permanent failure (bad key / no plan) → bench for permanentBenchMs
@@ -140,9 +145,11 @@ export function nextBench(
   prevDeadUntil: number | undefined,
   now: number,
   policy: PolicyOptions = DEFAULT_POLICY,
+  maxPct?: number,
 ): number | undefined {
   if (quota.ok) {
-    return (quota.used5h ?? 0) >= policy.exhaustedPct ? quota.reset5h : undefined;
+    const threshold = maxPct !== undefined ? maxPct : policy.exhaustedPct;
+    return (quota.used5h ?? 0) >= threshold ? quota.reset5h : undefined;
   }
   if (quota.transient) return prevDeadUntil;
   return now + policy.permanentBenchMs;
