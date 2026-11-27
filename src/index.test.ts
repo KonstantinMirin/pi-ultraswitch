@@ -101,6 +101,7 @@ function zaiState(): { lastSwitchAt?: number; keys?: Record<string, { deadUntil?
 const setModelCalls: string[] = [];
 const recorded = { notifications: [] as { text: string; level: string }[], status: {} as Record<string, string>, inputs: [] as string[], selects: [] as string[] };
 let typedKey = "";
+let nextSelectMarker: string | undefined; // the fake select returns the item containing this marker when set
 
 function makePi() {
   const handlers: Record<string, (event: any, ctx: any) => any> = {};
@@ -125,6 +126,11 @@ function makePi() {
       },
       select: async (_title: string, items: string[]) => {
         recorded.selects.push(items.join(","));
+        if (nextSelectMarker) {
+          const hit = items.find((i) => i.includes(nextSelectMarker ?? ""));
+          nextSelectMarker = undefined;
+          if (hit) return hit;
+        }
         return items[items.length - 1];
       },
       input: async (prompt: string) => {
@@ -319,6 +325,13 @@ test("/uswitch add validates against the selected provider's usage API", async (
   typedKey = KEY_K;
   await commands.uswitch.handler("add accepted", ctx);
   assert.ok(existsSync(join(KIMI_ROOT, "keys", "accepted")));
+});
+
+test("selecting an account in the /uswitch status table switches to it", async () => {
+  nextSelectMarker = "beta"; // simulate choosing the beta line in the menu
+  await commands.uswitch.handler("status", ctx); // bare /uswitch takes the same path
+  assert.equal(zaiTarget(), "keys/beta");
+  assert.ok(recorded.notifications.some((n) => n.text.includes("zai/beta")));
 });
 
 test("/uswitch status renders every account across providers", async () => {

@@ -42,6 +42,7 @@ pi install ~/projects/pi-ultraswitch
 - **Status bar** — `⇄ zai/key-a · 28%/5h · 5%/wk · reset 01:41 | kimi-coding 0%/5h`,
   refreshed every 90 s.
 - **`/uswitch`** — status table of every account across providers.
+  Selecting an account in the menu switches to it.
   - `/uswitch` or `/uswitch status`
   - `/uswitch next` — best available account other than the current one
     (same-provider preferred)

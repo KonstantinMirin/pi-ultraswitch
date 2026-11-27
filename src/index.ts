@@ -383,8 +383,17 @@ export default function ultraswitch(pi: ExtensionAPI) {
   }
 
   async function cmdStatus(ctx: ExtensionContext): Promise<void> {
-    if (ctx.hasUI) await ctx.ui.select("Pool accounts (Esc to close)", statusLines());
-    else notify(statusLines().join(" | "));
+    const lines = statusLines();
+    if (!ctx.hasUI) {
+      notify(lines.join(" | "));
+      return;
+    }
+    const picked = await ctx.ui.select("Pool accounts (select to switch, Esc to close)", lines);
+    if (!picked) return; // Esc
+    // lines look like "▶ zai/key-a: max · …" — selecting one switches
+    // through the same path as /uswitch use
+    const match = /^[▶ ] ([^ ]+): /.exec(picked);
+    if (match) await cmdUse(match[1], ctx);
   }
 
   async function cmdNext(ctx: ExtensionContext): Promise<void> {
