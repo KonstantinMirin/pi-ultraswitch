@@ -111,7 +111,8 @@ function makePi() {
     isIdle: () => true,
     modelRegistry: {
       find: (pid: string, id: string) =>
-        (pid === "kimi-coding" && id === "k3") || (pid === "zai" && id === "glm-5.2")
+        (pid === "kimi-coding" && ["k3", "k3.1-pro"].includes(id)) ||
+        (pid === "zai" && ["glm-5.2", "glm-5.3", "glm-5-turbo"].includes(id))
           ? { provider: pid, id }
           : null,
     },
@@ -280,6 +281,19 @@ test("/uswitch use accepts provider/label form and rejects unknown accounts", as
   await commands.uswitch.handler("use ../state.json", ctx);
   assert.equal(zaiTarget(), before);
   assert.ok(recorded.notifications.some((n) => n.text.includes("no key file")));
+});
+
+test("/uswitch use accepts a MODEL ID — the user's mental path — and sets the model", async () => {
+  await commands.uswitch.handler("use glm-5.3", ctx);
+  assert.equal(poolFile().activeProvider, "zai"); // pool steered to the model's provider
+  assert.equal(setModelCalls[setModelCalls.length - 1], "zai/glm-5.3"); // session model set to the requested one
+  assert.ok(recorded.notifications.some((n) => n.text.includes("model glm-5.3")));
+});
+
+test("/uswitch use with no argument prints usage, not a confusing warning", async () => {
+  await commands.uswitch.handler("use", ctx);
+  assert.ok(recorded.notifications.some((n) => n.text.includes("usage: /uswitch use")));
+  assert.ok(!recorded.notifications.some((n) => n.text.includes("no key file ''")));
 });
 
 test("a per-member cap benches a cross-provider account", async () => {

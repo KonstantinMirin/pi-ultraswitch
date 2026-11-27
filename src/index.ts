@@ -422,14 +422,60 @@ export default function ultraswitch(pi: ExtensionAPI) {
     return { provider: hits[0].id, label: arg };
   }
 
+  /** Resolve an argument as a MODEL ID on a pool provider (e.g. "glm-5.3").
+   *  Users think in models, not key labels — `/uswitch use glm-5.3` must
+   *  work. Provider-qualified "zai/glm-5.3" is checked against the
+   *  provider's registry too. */
+  function resolveModelArg(arg: string): { provider: string; model: unknown } | null {
+    if (!uiCtx?.modelRegistry?.find) return null;
+    const slash = arg.indexOf("/");
+    if (slash !== -1) {
+      const pid = arg.slice(0, slash);
+      const id = arg.slice(slash + 1);
+      if (!specs.some((s) => s.id === pid)) return null;
+      const m = uiCtx.modelRegistry.find(pid, id);
+      return m ? { provider: pid, model: m } : null;
+    }
+    for (const spec of specs) {
+      const m = uiCtx.modelRegistry.find(spec.id, arg);
+      if (m) return { provider: spec.id, model: m };
+    }
+    return null;
+  }
+
   async function cmdUse(arg: string, ctx: ExtensionContext): Promise<void> {
+    if (!arg) {
+      notify("usage: /uswitch use <key label or model id>", "warning");
+      return;
+    }
     const resolved = resolveAccountArg(arg);
-    if ("error" in resolved) {
+    if (!("error" in resolved)) {
+      const cross = resolved.provider !== activeAccount().provider;
+      switchTo(resolved.provider, resolved.label, "selected", "manual", cross);
+      await pollAll();
+      return;
+    }
+    // model id — the user named a model, not a key label: steer the pool
+    // to that provider and set this session's model to it
+    const modelHit = resolveModelArg(arg);
+    if (!modelHit) {
       notify(resolved.error, "warning");
       return;
     }
-    const cross = resolved.provider !== activeAccount().provider;
-    switchTo(resolved.provider, resolved.label, "selected", "manual", cross);
+    const spec = specFor(modelHit.provider);
+    const label = spec ? store.readCurrent(spec.root) : null;
+    if (!spec || !label) {
+      notify(`no keys configured for ${modelHit.provider}`, "warning");
+      return;
+    }
+    // switch pool without model-follow, then set the requested model
+    // directly — its model_select steers to the same provider (no-op)
+    switchTo(modelHit.provider, label, `model ${arg}`, "manual", false);
+    const ok = await pi.setModel(modelHit.model as Parameters<ExtensionAPI["setModel"]>[0]);
+    if (!ok) {
+      notify(`setModel(${modelHit.provider}/${arg}) refused — auth not configured`, "error");
+      return;
+    }
     await pollAll();
   }
 
@@ -507,13 +553,10 @@ export default function ultraswitch(pi: ExtensionAPI) {
         case "add":
           return cmdAdd(rest[0], ctx);
         default:
-          // bare label: /uswitch <label> switches directly, matching the
-          // completions and the zswap CLI; qualified "provider/label" too
-          if (rest.length === 0) {
-            const resolved = resolveAccountArg(cmd ?? "");
-            if (!("error" in resolved)) return cmdUse(cmd ?? "", ctx);
-          }
-          notify(`unknown subcommand '${cmd}' — status | next | use <label> | add | <label>`, "warning");
+          // bare argument: /uswitch <label or model> switches directly,
+          // matching the completions and the zswap CLI
+          if (rest.length === 0 && cmd) return cmdUse(cmd, ctx);
+          notify(`unknown subcommand '${cmd}' — status | next | use <label or model> | add`, "warning");
       }
     },
   });

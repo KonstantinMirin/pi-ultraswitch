@@ -45,8 +45,12 @@ pi install ~/projects/pi-ultraswitch
   - `/uswitch` or `/uswitch status`
   - `/uswitch next` — best available account other than the current one
     (same-provider preferred)
-  - `/uswitch use <label>`, `/uswitch <label>`, or `/uswitch <provider>/<label>`
-    — pick an account; crosses providers when needed
+  - `/uswitch use <what>` — pick an account or a model. Both namespaces
+    work: a **key label** (`key-a`, `zai-postindustria`, `kimi-main`, or
+    `provider/label`) switches the pool account; a **model id**
+    (`glm-5.3`, `k3`, or `provider/model`) steers the pool to that model's
+    provider AND sets this session's model to it. Bare form:
+    `/uswitch glm-5.3` works the same.
   - `/uswitch add [label]` — register a new key (validated against the
     provider's usage API before saving; clipboard option so the key is never
     displayed)
