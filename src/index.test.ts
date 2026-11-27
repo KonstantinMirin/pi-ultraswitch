@@ -219,3 +219,16 @@ test("/uswitch status renders every key with its quota", async () => {
   await commands.uswitch.handler("status", ctx);
   assert.ok(recorded.selects.some((s) => s.includes("alpha") && s.includes("beta")));
 });
+
+test("a bare label switches directly, matching the completions and the CLI", async () => {
+  await commands.uswitch.handler("alpha", ctx);
+  assert.equal(currentTarget(), "keys/alpha");
+  assert.ok(recorded.notifications.some((n) => n.text.includes("zai key -> alpha")));
+});
+
+test("an unknown argument that is not a key label is refused", async () => {
+  const before = currentTarget();
+  await commands.uswitch.handler("frobnicate", ctx);
+  assert.equal(currentTarget(), before);
+  assert.ok(recorded.notifications.some((n) => n.text.includes("unknown subcommand")));
+});

@@ -295,7 +295,10 @@ export default function ultraswitch(pi: ExtensionAPI) {
         case "add":
           return cmdAdd(rest[0], ctx);
         default:
-          notify(`unknown subcommand '${cmd}' — status | next | use <label> | add`, "warning");
+          // bare label: /uswitch <label> switches directly, matching the
+          // completions and the zswap CLI
+          if (store.readKey(cmd ?? "", root)) return cmdUse(cmd ?? "", ctx);
+          notify(`unknown subcommand '${cmd}' — status | next | use <label> | add | <label>`, "warning");
       }
     },
   });

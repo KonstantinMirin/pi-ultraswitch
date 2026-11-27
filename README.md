@@ -11,9 +11,10 @@ in the status bar, and fail over automatically when a window runs out.
   every 90 seconds from Z.ai's usage monitor (one quota-free GET per key).
 - **`/uswitch`** — status table of all keys; `next` switches to the best
   available key other than the current one (a forced pick — it is not a
-  balance operation); `use <label>` picks one; `add` registers a new
-  subscription (label + key, validated against the monitor before saving;
-  clipboard via `pbpaste` so the key is never displayed).
+  balance operation); `use <label>` or a bare `/uswitch <label>` picks one;
+  `add` registers a new subscription (label + key, validated against the
+  monitor before saving; clipboard via `pbpaste` so the key is never
+  displayed).
 - **Even usage** — keys within 8 percentage points of each other stay
   put; at 8 or more (`hysteresisPct`), and at least `minIntervalMs` (5 min)
   after the last switch, rotation moves to the least-used key, so the
