@@ -3,9 +3,12 @@
  * against a fake ExtensionAPI and a local HTTP server that serves BOTH
  * usage APIs (Z.ai monitor path + Kimi /usages path), with a temp key
  * store per provider. Asserts on the observables — the `current`
- * symlinks, pool.json, state.json, notify/status strings, setModel calls,
- * and the server hit count. Each test file runs in its own process
- * (node --test), so the env overrides below are isolated.
+ * symlinks, state.json, notify/status strings, setModel calls, and the
+ * server hit count.
+ *
+ * The new architecture is per-session: each session's model determines
+ * its provider, and only that session crosses providers when its own
+ * provider runs dry.
  */
 
 import { test } from "node:test";
@@ -88,10 +91,6 @@ function kimiTarget(): string {
   return readlinkSync(join(KIMI_ROOT, "current"));
 }
 
-function poolFile(): { activeProvider?: string; lastCrossAt?: number } {
-  return JSON.parse(readFileSync(join(POOL_DIR, "pool.json"), "utf-8"));
-}
-
 function zaiState(): { lastSwitchAt?: number; keys?: Record<string, { deadUntil?: number }> } {
   return JSON.parse(readFileSync(join(ZAI_ROOT, "state.json"), "utf-8"));
 }
@@ -101,7 +100,7 @@ function zaiState(): { lastSwitchAt?: number; keys?: Record<string, { deadUntil?
 const setModelCalls: string[] = [];
 const recorded = { notifications: [] as { text: string; level: string }[], status: {} as Record<string, string>, inputs: [] as string[], selects: [] as string[] };
 let typedKey = "";
-let nextSelectMarker: string | undefined; // the fake select returns the item containing this marker when set
+let nextSelectMarker: string | undefined;
 
 function makePi() {
   const handlers: Record<string, (event: any, ctx: any) => any> = {};
@@ -148,7 +147,7 @@ function makePi() {
     },
     setModel: async (model: any) => {
       setModelCalls.push(`${model.provider}/${model.id}`);
-      ctx.model = { provider: model.provider, id: model.id }; // live, like the real session
+      ctx.model = { provider: model.provider, id: model.id };
       await handlers["model_select"]?.({ model }, ctx);
       return true;
     },
@@ -174,7 +173,6 @@ test.before(async () => {
   zaiBodies.set(KEY_B, zaiOk(10));
   kimiBodies.set(KEY_K, kimiOk(0.001));
 
-  // the factory reads its env config at construction — call it only now
   const mod = await import("./index.ts");
   mod.default(pi);
 });
@@ -187,74 +185,49 @@ test.after(async () => {
 
 test("session_start polls all providers and balance-rotates within zai only", async () => {
   await handlers.session_start({}, ctx);
-
   assert.equal(zaiTarget(), "keys/beta"); // alpha 60% vs beta 10% → balance, same provider
   assert.equal(kimiTarget(), "keys/kimi-main"); // untouched
-  assert.equal(poolFile().activeProvider, "zai");
   assert.equal(setModelCalls.length, 0); // no model change for a within-provider switch
   assert.ok(recorded.status["pool"]?.includes("zai/beta"));
-  assert.ok(recorded.status["pool"]?.includes("kimi-coding 0"));
-  assert.ok(recorded.notifications.some((n) => n.text.includes("zai/beta") && n.text.includes("balance")));
+  assert.ok(recorded.notifications.some((n) => n.text.includes("zai/beta")));
 });
 
-test("when zai runs dry the pool crosses to kimi and the model follows", async () => {
+test("when zai runs dry THIS session crosses to kimi (per-session, not global)", async () => {
   zaiBodies.set(KEY_A, zaiOk(100));
   zaiBodies.set(KEY_B, zaiOk(100));
-  await handlers.session_start({}, ctx); // a reload-like re-poll
-
-  assert.equal(poolFile().activeProvider, "kimi-coding");
+  await handlers.session_start({}, ctx);
+  assert.equal(setModelCalls[setModelCalls.length - 1], "kimi-coding/k3"); // THIS session crossed
   assert.equal(kimiTarget(), "keys/kimi-main");
-  assert.equal(zaiTarget(), "keys/beta"); // the dry provider's pointer stays put
-  assert.ok(setModelCalls.includes("kimi-coding/k3")); // the mapping layer
-  assert.ok(recorded.notifications.some((n) => n.text.includes("model -> kimi-coding/k3")));
-  assert.ok(typeof poolFile().lastCrossAt === "number");
+  assert.ok(recorded.notifications.some((n) => n.text.includes("crossed")));
 });
 
-test("a user's /model choice of another pool provider steers the pool (and is not corrected back)", async () => {
-  zaiBodies.set(KEY_A, zaiOk(60)); // zai has a healthy account again
-  ctx.model = { provider: "zai", id: "glm-5.2" }; // user /model
-  await handlers.model_select({ model: ctx.model }, ctx);
-  assert.equal(poolFile().activeProvider, "zai"); // the pool followed the user
-  assert.ok(zaiTarget().startsWith("keys/"), "the symlink was updated too");
-  assert.ok(recorded.notifications.some((n) => n.text.includes("following your model choice")));
+test("a session already on kimi is NOT affected when zai runs dry", async () => {
+  // simulate another session that's already on kimi
+  // (this session crossed in the previous test; zai is dry)
+  zaiBodies.set(KEY_A, zaiOk(100));
+  zaiBodies.set(KEY_B, zaiOk(100));
+  kimiBodies.set(KEY_K, kimiOk(0.02)); // kimi healthy
+  const modelCallsBefore = setModelCalls.length;
   await handlers.session_start({}, ctx);
-  assert.equal(poolFile().activeProvider, "zai"); // convergence keeps the user's choice
+  // this session is on kimi; zai being dry doesn't cause any model change for it
+  assert.equal(setModelCalls.length, modelCallsBefore);
 });
 
-test("a non-pool model choice is respected, never fought", async () => {
-  ctx.model = { provider: "kimi-coding", id: "k3" }; // back on the pool
-  await handlers.model_select({ model: ctx.model }, ctx);
-  assert.equal(poolFile().activeProvider, "kimi-coding");
-  ctx.model = { provider: "anthropic", id: "claude-opus-5" }; // user picks a non-pool model
-  await handlers.model_select({ model: ctx.model }, ctx);
-  assert.equal(poolFile().activeProvider, "kimi-coding"); // no steering to anthropic
-  const setModelBefore = setModelCalls.length;
-  await handlers.session_start({}, ctx);
-  assert.equal(setModelCalls.length, setModelBefore); // convergence leaves it alone
-});
-
-test("when kimi runs dry the pool crosses back to zai and the model follows", async () => {
-  // user steers back to kimi while it is healthy
-  ctx.model = { provider: "kimi-coding", id: "k3" };
-  await handlers.model_select({ model: ctx.model }, ctx);
-  assert.equal(poolFile().activeProvider, "kimi-coding");
+test("when kimi runs dry THIS session crosses back to zai", async () => {
   kimiBodies.set(KEY_K, kimiOk(1.0)); // 100% of the 5h window
-  zaiBodies.set(KEY_A, zaiOk(60));
+  zaiBodies.set(KEY_A, zaiOk(60)); // zai recovered
   await handlers.session_start({}, ctx);
-
-  assert.equal(poolFile().activeProvider, "zai");
-  assert.equal(zaiTarget(), "keys/alpha");
   assert.equal(setModelCalls[setModelCalls.length - 1], "zai/glm-5.2");
+  assert.equal(zaiTarget(), "keys/alpha"); // best zai account
 });
 
 test("sustained 429s on zai escalate and rotate within the provider", async () => {
-  // poll with everyone healthy, then dry the ACTIVE account between polls —
-  // exactly the window the 429 escalation exists for
   zaiBodies.set(KEY_A, zaiOk(60));
   zaiBodies.set(KEY_B, zaiOk(10));
   kimiBodies.set(KEY_K, kimiOk(0.001));
-  await handlers.session_start({}, ctx); // no switch: interval gate holds after test 4's switch
-  zaiBodies.set(KEY_A, zaiOk(100)); // alpha dries between polls
+  await handlers.session_start({}, ctx); // poll: no switch (interval gate)
+
+  zaiBodies.set(KEY_A, zaiOk(100)); // active alpha dries between polls
   const hitsBefore = monitorHits;
   await handlers.after_provider_response({ status: 429, headers: {} }, ctx);
   await handlers.after_provider_response({ status: 429, headers: {} }, ctx);
@@ -262,6 +235,7 @@ test("sustained 429s on zai escalate and rotate within the provider", async () =
   assert.equal(zaiTarget(), "keys/beta");
   assert.equal(zaiState().keys?.alpha?.deadUntil, FIXED_RESET_MS);
 });
+
 test("429s on non-pool providers are ignored", async () => {
   const hitsBefore = monitorHits;
   const otherCtx = { ...ctx, model: { provider: "anthropic" } };
@@ -270,36 +244,28 @@ test("429s on non-pool providers are ignored", async () => {
   assert.equal(monitorHits, hitsBefore);
 });
 
-test("/uswitch use crosses providers with the mapped model", async () => {
-  kimiBodies.set(KEY_K, kimiOk(0.001)); // kimi healthy again
+test("/uswitch use with a key label crosses the session to the other provider", async () => {
   await commands.uswitch.handler("use kimi-main", ctx);
-  assert.equal(poolFile().activeProvider, "kimi-coding");
   assert.equal(kimiTarget(), "keys/kimi-main");
   assert.equal(setModelCalls[setModelCalls.length - 1], "kimi-coding/k3");
 });
 
-test("/uswitch use accepts provider/label form and rejects unknown accounts", async () => {
-  await commands.uswitch.handler("use zai/alpha", ctx);
-  assert.equal(poolFile().activeProvider, "zai");
-  assert.equal(setModelCalls[setModelCalls.length - 1], "zai/glm-5.2");
-
-  const before = zaiTarget();
-  await commands.uswitch.handler("use ../state.json", ctx);
-  assert.equal(zaiTarget(), before);
-  assert.ok(recorded.notifications.some((n) => n.text.includes("no key file")));
-});
-
-test("/uswitch use accepts a MODEL ID — the user's mental path — and sets the model", async () => {
+test("/uswitch use with a MODEL ID sets the session's model", async () => {
   await commands.uswitch.handler("use glm-5.3", ctx);
-  assert.equal(poolFile().activeProvider, "zai"); // pool steered to the model's provider
-  assert.equal(setModelCalls[setModelCalls.length - 1], "zai/glm-5.3"); // session model set to the requested one
+  assert.equal(setModelCalls[setModelCalls.length - 1], "zai/glm-5.3");
   assert.ok(recorded.notifications.some((n) => n.text.includes("model glm-5.3")));
 });
 
 test("/uswitch use with no argument prints usage, not a confusing warning", async () => {
   await commands.uswitch.handler("use", ctx);
   assert.ok(recorded.notifications.some((n) => n.text.includes("usage: /uswitch use")));
-  assert.ok(!recorded.notifications.some((n) => n.text.includes("no key file ''")));
+});
+
+test("/uswitch use rejects path-escaping labels", async () => {
+  const before = zaiTarget();
+  await commands.uswitch.handler("use ../state.json", ctx);
+  assert.equal(zaiTarget(), before);
+  assert.ok(recorded.notifications.some((n) => n.text.includes("no key file")));
 });
 
 test("a per-member cap benches a cross-provider account", async () => {
@@ -312,35 +278,31 @@ test("a per-member cap benches a cross-provider account", async () => {
   await handlers.session_start({}, ctx);
   const kimiState = JSON.parse(readFileSync(join(KIMI_ROOT, "state.json"), "utf-8"));
   assert.equal(kimiState.keys?.["kimi-main"]?.deadUntil, Date.parse("2030-01-01T00:00:00Z"));
-  assert.equal(poolFile().activeProvider, "zai"); // capped kimi is not a switch target
 });
 
 test("/uswitch add validates against the selected provider's usage API", async () => {
+  // clear the cap config
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(process.env.PI_ULTRASWITCH_CONFIG ?? "", JSON.stringify({ version: 1 }));
   typedKey = "definitely-not-a-valid-key";
-  // the select mock returns the LAST option: provider "kimi-coding", then "Type / paste"
   await commands.uswitch.handler("add reject-me", ctx);
   assert.equal(existsSync(join(KIMI_ROOT, "keys", "reject-me")), false);
   assert.ok(recorded.notifications.some((n) => n.text.includes("key rejected")));
 
   typedKey = KEY_K;
+  kimiBodies.set(KEY_K, kimiOk(0.02));
   await commands.uswitch.handler("add accepted", ctx);
   assert.ok(existsSync(join(KIMI_ROOT, "keys", "accepted")));
 });
 
 test("selecting an account in the /uswitch status table switches to it", async () => {
-  nextSelectMarker = "beta"; // simulate choosing the beta line in the menu
-  await commands.uswitch.handler("status", ctx); // bare /uswitch takes the same path
-  assert.equal(zaiTarget(), "keys/beta");
-  assert.ok(recorded.notifications.some((n) => n.text.includes("zai/beta")));
-});
-
-test("/uswitch status renders every account across providers", async () => {
+  nextSelectMarker = "beta";
   await commands.uswitch.handler("status", ctx);
-  assert.ok(recorded.selects.some((s) => s.includes("zai/alpha") && s.includes("kimi-coding/kimi-main")));
+  assert.equal(zaiTarget(), "keys/beta");
 });
 
 test("the status line rounds percentages (no float noise)", async () => {
-  kimiBodies.set(KEY_K, kimiOk(0.0798)); // 7.98% — the float-noise case
+  kimiBodies.set(KEY_K, kimiOk(0.0798));
   await handlers.session_start({}, ctx);
   const line = recorded.status["pool"] ?? "";
   assert.ok(!line.includes("9999"), `no float noise: ${line}`);

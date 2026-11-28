@@ -1,25 +1,33 @@
 /**
- * pi-ultraswitch — multi-provider, multi-account key rotation for Pi.
+ * pi-ultraswitch — per-session, multi-provider key rotation for Pi.
+ *
+ * Architecture: each session picks its own model (via /model or /uswitch
+ * use). The extension in that session ensures the provider behind that
+ * model has a good key, crossing to the mapped equivalent on the other
+ * provider only when its own provider runs dry. Other sessions are not
+ * affected.
+ *
+ * What's global (shared across sessions):
+ * - Key files and the `current` symlink per provider (models.json resolves
+ *   the key per request via !cat — one symlink per provider, so all
+ *   sessions on the same provider share the same key; same model, invisible)
+ * - Quota state (state.json per provider — benches, caps)
+ *
+ * What's per-session:
+ * - The model (Pi owns this: /model, pi.setModel)
+ * - Cross-provider decisions (only YOUR session switches when YOUR
+ *   provider is dry)
+ * - The 429 escalation (only the session that gets 429s acts)
  *
  * Mechanism (all verified):
- * - Each provider's models.json entry resolves its API key per request
- *   via `!cat <provider keys>/current`; commands in models.json run at
- *   request time and are not cached, so flipping a symlink switches every
- *   Pi session on its next request — no restarts.
+ * - Pi resolves each provider's API key on every request via the
+ *   `!command` in ~/.pi/agent/models.json; commands run at request time
+ *   and are not cached, so flipping a symlink switches every session on
+ *   that provider on its next request — no restarts.
  * - Pi's provider layer retries 429s itself; a flip between the 429 and
- *   the retry lands the retry on the fresh key (within a provider).
- * - Quota comes from each provider's usage API (Z.ai monitor, Kimi
- *   /usages — see docs/ and the research briefs); one quota-free GET per
+ *   the retry lands the retry on the fresh key.
+ * - Quota comes from each provider's usage API; one quota-free GET per
  *   account.
- *
- * Wiring structure: the POLICY (rotation.ts) owns which account to pick —
- * tiered, so within-provider switches are gap-driven and invisible, while
- * cross-provider switches happen only when the active provider runs dry
- * (a model change mid-conversation is expensive; see the cross policy).
- * This module owns WHEN to ask (poll timer, 429 escalation, manual
- * commands), applies every switch through ONE seam (`switchTo`), and
- * follows provider changes with `pi.setModel` via the model mapping
- * (pool.ts) — guarded by isIdle so a running turn is never disturbed.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -32,9 +40,7 @@ import {
   accountId,
   providerOf,
   providerSpecs,
-  readPoolState,
   resolveTargetModel,
-  writePoolState,
   type ProviderSpec,
 } from "./pool.ts";
 import * as store from "./store.ts";
@@ -55,16 +61,14 @@ export default function ultraswitch(pi: ExtensionAPI) {
   let uiCtx: ExtensionContext | undefined;
   let quotas = new Map<string, KeyQuota>();
   let polling = false;
+
+  // per-session: the model this session is on (tracked, never steered)
   let currentModelRef: string | null = null;
 
   // 429 escalation state (this session's requests only)
   let fail429 = 0;
   let lastSuccessAt = 0;
   let escalating = false;
-
-  // the model ref of the last switch the extension itself performed — lets
-  // model_select distinguish our own setModel from a user's /model choice
-  let lastSelfSetRef: string | null = null;
 
   function specFor(pid: string): ProviderSpec | undefined {
     return specs.find((s) => s.id === pid);
@@ -78,23 +82,22 @@ export default function ultraswitch(pi: ExtensionAPI) {
     if (uiCtx?.hasUI) uiCtx.ui.notify(text, level);
   }
 
-  // --- active account ---
+  // --- this session's provider ---
 
-  function activeAccount(): { provider: string; label: string } {
-    const pool = readPoolState();
-    const spec = specFor(pool.activeProvider) ?? specs[0];
-    if (!spec) return { provider: "(none)", label: "(none)" };
-    const label = store.readCurrent(spec.root);
-    return { provider: spec.id, label: label ?? store.readKeyLabels(spec.root)[0] ?? "(none)" };
+  function myProvider(): string {
+    return currentModelRef ? providerOf(currentModelRef) : "";
   }
 
-  function activeAccountId(): string {
-    const { provider, label } = activeAccount();
-    return accountId(provider, label);
+  function myProviderSpec(): ProviderSpec | undefined {
+    return specFor(myProvider());
   }
 
-  /** Per-member 5h cap from pool config; read fresh so edits apply on the
-   *  next poll. */
+  /** The label MY provider's symlink currently points at. */
+  function myActiveLabel(): string | null {
+    const spec = myProviderSpec();
+    return spec ? store.readCurrent(spec.root) : null;
+  }
+
   function capFor(account: string): number | undefined {
     return max5hPct(account);
   }
@@ -115,14 +118,14 @@ export default function ultraswitch(pi: ExtensionAPI) {
 
   // --- display ---
 
-  function fmtReset(ms: number | undefined): string {
-    if (!ms) return "?";
-    return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  }
-
   function pct(v: number | undefined): string {
     if (v === undefined) return "?";
     return (Math.round(v * 10) / 10).toString();
+  }
+
+  function fmtReset(ms: number | undefined): string {
+    if (!ms) return "?";
+    return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
 
   function fmtQuota(q: KeyQuota, longLabel: "wk" | "mo"): string {
@@ -134,19 +137,21 @@ export default function ultraswitch(pi: ExtensionAPI) {
   }
 
   function statusLine(): string {
-    const { provider, label } = activeAccount();
-    const q = quotas.get(accountId(provider, label));
+    const pid = myProvider();
+    const spec = myProviderSpec();
+    const label = spec ? store.readCurrent(spec.root) : null;
+    const q = label ? quotas.get(accountId(pid, label)) : undefined;
     let main: string;
-    if (!q) main = `${provider}/${label}`;
-    else if (!q.ok) main = `${provider}/${label} · ${q.error ?? "no data"}`;
-    else main = `${provider}/${label} · ${fmtQuota(q, longLabelFor(provider))}`;
+    if (!q) main = `${pid}/${label ?? "?"}`;
+    else if (!q.ok) main = `${pid}/${label} · ${q.error ?? "no data"}`;
+    else main = `${pid}/${label} · ${fmtQuota(q, longLabelFor(pid))}`;
     const others: string[] = [];
-    for (const spec of specs) {
-      if (spec.id === provider) continue;
+    for (const s of specs) {
+      if (s.id === pid) continue;
       const best = [...quotas.entries()]
-        .filter(([account, quota]) => providerOf(account) === spec.id && quota.ok)
+        .filter(([account, quota]) => providerOf(account) === s.id && quota.ok)
         .sort((a, b) => (a[1].used5h ?? 0) - (b[1].used5h ?? 0))[0];
-      if (best) others.push(`${spec.id} ${pct(best[1].used5h)}%/5h`);
+      if (best) others.push(`${s.id} ${pct(best[1].used5h)}%/5h`);
     }
     return others.length > 0 ? `⇄ ${main} | ${others.join(" | ")}` : `⇄ ${main}`;
   }
@@ -176,52 +181,57 @@ export default function ultraswitch(pi: ExtensionAPI) {
     return merged;
   }
 
-  // --- model following (the mapping layer) ---
+  // --- model switching (per-session) ---
 
-  /** Switch this session's model to the target provider's equivalent.
-   *  Guarded by isIdle so a running turn is never disturbed; the poll's
-   *  convergence retries while busy. */
-  async function followProviderModel(pid: string): Promise<boolean> {
+  /** Set this session's model to the mapped equivalent on the target
+   *  provider. Returns true on success. */
+  async function switchMyModel(pid: string): Promise<boolean> {
     if (!uiCtx || !currentModelRef) return false;
     if (providerOf(currentModelRef) === pid) return false;
-    if (uiCtx.isIdle && !uiCtx.isIdle()) return false;
     const target = resolveTargetModel(currentModelRef, pid);
     const targetProvider = providerOf(target);
     const targetId = target.slice(targetProvider.length + 1);
     const model = uiCtx.modelRegistry?.find?.(targetProvider, targetId);
     if (!model) {
-      notify(`no model '${target}' to follow the pool switch to ${pid}`, "error");
+      notify(`no model '${target}' on ${pid} to cross to`, "error");
       return false;
     }
-    lastSelfSetRef = target;
     const ok = await pi.setModel(model);
     if (!ok) {
       notify(`setModel(${target}) refused — auth not configured`, "error");
       return false;
     }
-    notify(`model -> ${target} (pool switched to ${pid})`);
+    notify(`crossed to ${target} (${pid})`);
     return true;
   }
 
-  // --- the ONE switch seam ---
+  // --- the key rotation seam (global for the provider, invisible) ---
 
-  function switchTo(pid: string, label: string, detail: string, trigger: string, cross: boolean): void {
+  function rotateKey(pid: string, label: string, detail: string): void {
     const spec = specFor(pid);
     if (!spec) return;
     store.setCurrent(label, spec.root);
     const state = store.readState(spec.root);
     state.lastSwitchAt = Date.now();
     store.writeState(state, spec.root);
-
-    const pool = readPoolState();
-    pool.activeProvider = pid;
-    if (cross) pool.lastCrossAt = Date.now();
-    writePoolState(pool);
-
     fail429 = 0;
-    notify(`pool -> ${pid}/${label} (${detail}) [${trigger}]${cross ? " · model follows" : ""}`);
+    notify(`key -> ${pid}/${label} (${detail})`);
     renderStatus();
-    if (cross) void followProviderModel(pid);
+  }
+
+  // --- the cross-provider seam (per-session, changes the model) ---
+
+  async function crossSession(pid: string, label: string): Promise<void> {
+    const spec = specFor(pid);
+    if (!spec) return;
+    // ensure the target provider's symlink points at a good key
+    store.setCurrent(label, spec.root);
+    const state = store.readState(spec.root);
+    state.lastSwitchAt = Date.now();
+    store.writeState(state, spec.root);
+    fail429 = 0;
+    await switchMyModel(pid);
+    renderStatus();
   }
 
   // --- polling ---
@@ -238,46 +248,45 @@ export default function ultraswitch(pi: ExtensionAPI) {
         }
       }
       renderStatus();
-      await maybeRotate("poll");
-      // convergence: this session's model follows the pool's provider —
-      // only for pool providers; a deliberate non-pool choice (e.g. an
-      // anthropic model) is left alone
-      const pool = readPoolState();
-      if (
-        currentModelRef &&
-        specs.some((s) => s.id === providerOf(currentModelRef)) &&
-        providerOf(currentModelRef) !== pool.activeProvider
-      ) {
-        await followProviderModel(pool.activeProvider);
-      }
+      await maybeRotate();
     } finally {
       polling = false;
     }
   }
 
-  async function maybeRotate(trigger: "poll" | "429" | "manual"): Promise<void> {
-    const { provider, label } = activeAccount();
-    if (provider === "(none)") return;
-    const spec = specFor(provider);
+  /** Decide and act: rotate keys within my provider, or cross my session
+   *  if my provider is dry. Other sessions are not affected. */
+  async function maybeRotate(): Promise<void> {
+    const pid = myProvider();
+    if (!pid) return;
+    const spec = specFor(pid);
     if (!spec) return;
+    const label = store.readCurrent(spec.root);
+    if (!label) return;
+
+    const states = poolStates();
     const state = store.readState(spec.root);
-    const pool = readPoolState();
     const decision = pickTarget(
       quotas,
-      poolStates(),
-      accountId(provider, label),
+      states,
+      accountId(pid, label),
       Date.now(),
       state.lastSwitchAt ?? 0,
-      pool.lastCrossAt ?? 0,
+      0,
       policy(),
     );
-    if (!decision || decision.account === accountId(provider, label)) return;
+    if (!decision) return;
 
     const targetProvider = providerOf(decision.account);
     const targetLabel = decision.account.slice(targetProvider.length + 1);
-    const q = quotas.get(decision.account);
-    const usage = q?.ok ? `, ${q.used5h ?? "?"}%/5h` : "";
-    switchTo(targetProvider, targetLabel, `${decision.reason}${usage}`, trigger, decision.cross === true);
+
+    if (targetProvider === pid) {
+      // same provider: rotate the key (global, invisible)
+      rotateKey(pid, targetLabel, decision.reason);
+    } else {
+      // cross-provider: switch MY session (per-session)
+      await crossSession(targetProvider, targetLabel);
+    }
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -290,33 +299,8 @@ export default function ultraswitch(pi: ExtensionAPI) {
   });
 
   pi.on("model_select", async (event) => {
-    const ref = `${event.model.provider}/${event.model.id}`;
-    currentModelRef = ref;
-    if (ref === lastSelfSetRef) {
-      lastSelfSetRef = null; // one-shot marker: consumed by our own switch
-      return;
-    }
-    // user steering: a /model (or Ctrl+P) choice of another pool provider
-    // moves the pool — every session follows the user's choice instead of
-    // "correcting" it back
-    const pid = event.model.provider;
-    if (specs.some((s) => s.id === pid)) {
-      const pool = readPoolState();
-      if (pool.activeProvider !== pid) {
-        pool.activeProvider = pid;
-        pool.lastCrossAt = Date.now();
-        writePoolState(pool);
-        // keep the provider's pointer in step with the pool so the
-        // convergence does not fight the symlink on the next poll
-        const spec = specFor(pid);
-        if (spec) {
-          const label = store.readCurrent(spec.root);
-          if (label) store.setCurrent(label, spec.root);
-        }
-        notify(`pool -> ${pid} (following your model choice)`);
-        renderStatus();
-      }
-    }
+    // track the model change — per-session, no steering, no pool state
+    currentModelRef = `${event.model.provider}/${event.model.id}`;
   });
 
   pi.on("session_shutdown", async () => {
@@ -327,9 +311,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
 
   /**
    * Sustained 429s: re-poll the account this session is actually using and
-   * rotate if warranted. Transient 429s (per-account concurrency) are left
-   * to Pi's own retry; only repeated failures with no recent success
-   * escalate here.
+   * rotate if warranted. Only THIS session acts.
    */
   pi.on("after_provider_response", async (event, ctx) => {
     const pid = ctx.model?.provider;
@@ -350,7 +332,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
       if (!spec) return;
       const label = store.readCurrent(spec.root);
       if (label) await refreshQuota(pid, label);
-      await maybeRotate("429");
+      await maybeRotate();
     } finally {
       escalating = false;
     }
@@ -359,7 +341,8 @@ export default function ultraswitch(pi: ExtensionAPI) {
   // --- commands ---
 
   function statusLines(): string[] {
-    const { provider, label: activeLabel } = activeAccount();
+    const pid = myProvider();
+    const activeLabel = myActiveLabel();
     const now = Date.now();
     const lines: string[] = [];
     for (const spec of specs) {
@@ -374,7 +357,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
         if (!q) desc = "not polled yet";
         else if (!q.ok) desc = q.error ?? "no data";
         else desc = `${q.level ?? "?"} · ${fmtQuota(q, longLabelFor(spec.id))}${cap !== undefined ? ` (cap ${cap}%)` : ""}`;
-        const active = spec.id === provider && label === activeLabel;
+        const active = spec.id === pid && label === activeLabel;
         lines.push(`${active ? "▶ " : "  "}${account}: ${desc}${benched}`);
       }
     }
@@ -390,19 +373,18 @@ export default function ultraswitch(pi: ExtensionAPI) {
     }
     const picked = await ctx.ui.select("Pool accounts (select to switch, Esc to close)", lines);
     if (!picked) return; // Esc
-    // lines look like "▶ zai/key-a: max · …" — selecting one switches
-    // through the same path as /uswitch use
     const match = /^[▶ ] ([^ ]+): /.exec(picked);
     if (match) await cmdUse(match[1], ctx);
   }
 
   async function cmdNext(ctx: ExtensionContext): Promise<void> {
-    const before = activeAccount();
     await pollAll();
-    const active = activeAccount();
-    if (active.provider === "(none)") return;
-    if (active.provider !== before.provider || active.label !== before.label) return; // the poll already rotated
-    const pick = pickNext(quotas, poolStates(), activeAccountId(), Date.now(), policy());
+    const pid = myProvider();
+    const spec = myProviderSpec();
+    const label = spec ? store.readCurrent(spec.root) : null;
+    if (!pid || !spec || !label) return;
+
+    const pick = pickNext(quotas, poolStates(), accountId(pid, label), Date.now(), policy());
     if (!pick) {
       notify("already on the best available account", "info");
       return;
@@ -410,7 +392,11 @@ export default function ultraswitch(pi: ExtensionAPI) {
     const targetProvider = providerOf(pick.account);
     const targetLabel = pick.account.slice(targetProvider.length + 1);
     const q = quotas.get(pick.account);
-    switchTo(targetProvider, targetLabel, `${q?.used5h ?? "?"}%/5h`, "manual", pick.cross === true);
+    if (targetProvider === pid) {
+      rotateKey(pid, targetLabel, `${q?.used5h ?? "?"}%/5h`);
+    } else {
+      await crossSession(targetProvider, targetLabel);
+    }
   }
 
   /** Resolve a bare label or "provider/label" to one account. */
@@ -431,10 +417,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
     return { provider: hits[0].id, label: arg };
   }
 
-  /** Resolve an argument as a MODEL ID on a pool provider (e.g. "glm-5.3").
-   *  Users think in models, not key labels — `/uswitch use glm-5.3` must
-   *  work. Provider-qualified "zai/glm-5.3" is checked against the
-   *  provider's registry too. */
+  /** Resolve an argument as a MODEL ID on a pool provider (e.g. "glm-5.3"). */
   function resolveModelArg(arg: string): { provider: string; model: unknown } | null {
     if (!uiCtx?.modelRegistry?.find) return null;
     const slash = arg.indexOf("/");
@@ -459,13 +442,16 @@ export default function ultraswitch(pi: ExtensionAPI) {
     }
     const resolved = resolveAccountArg(arg);
     if (!("error" in resolved)) {
-      const cross = resolved.provider !== activeAccount().provider;
-      switchTo(resolved.provider, resolved.label, "selected", "manual", cross);
+      const cross = resolved.provider !== myProvider();
+      if (cross) {
+        await crossSession(resolved.provider, resolved.label);
+      } else {
+        rotateKey(resolved.provider, resolved.label, "selected");
+      }
       await pollAll();
       return;
     }
-    // model id — the user named a model, not a key label: steer the pool
-    // to that provider and set this session's model to it
+    // model id — the user named a model, not a key label
     const modelHit = resolveModelArg(arg);
     if (!modelHit) {
       notify(resolved.error, "warning");
@@ -477,9 +463,8 @@ export default function ultraswitch(pi: ExtensionAPI) {
       notify(`no keys configured for ${modelHit.provider}`, "warning");
       return;
     }
-    // switch pool without model-follow, then set the requested model
-    // directly — its model_select steers to the same provider (no-op)
-    switchTo(modelHit.provider, label, `model ${arg}`, "manual", false);
+    // ensure the provider's key is good, then set this session's model
+    rotateKey(modelHit.provider, label, `model ${arg}`);
     const ok = await pi.setModel(modelHit.model as Parameters<ExtensionAPI["setModel"]>[0]);
     if (!ok) {
       notify(`setModel(${modelHit.provider}/${arg}) refused — auth not configured`, "error");
@@ -538,7 +523,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
   }
 
   pi.registerCommand("uswitch", {
-    description: "Pool keys: status / next / use <label> / add",
+    description: "Pool keys: status / next / use <label or model> / add",
     getArgumentCompletions: (prefix: string) => {
       const labels = new Set<string>();
       for (const spec of specs) {
@@ -562,8 +547,6 @@ export default function ultraswitch(pi: ExtensionAPI) {
         case "add":
           return cmdAdd(rest[0], ctx);
         default:
-          // bare argument: /uswitch <label or model> switches directly,
-          // matching the completions and the zswap CLI
           if (rest.length === 0 && cmd) return cmdUse(cmd, ctx);
           notify(`unknown subcommand '${cmd}' — status | next | use <label or model> | add`, "warning");
       }

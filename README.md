@@ -3,11 +3,11 @@
 Multi-provider, multi-account key rotation for the
 [Pi coding agent](https://github.com/earendil-works/pi-coding-agent): loop
 through the usage windows of your Z.AI (GLM) and Kimi (Moonshot) coding-plan
-subscriptions — even usage within a provider, automatic crossover with model
-remapping when a provider runs dry, live usage in the status bar.
+subscriptions — per-session model control, automatic key rotation within a
+provider, automatic crossover when your provider runs dry, live usage in
+the status bar.
 
-How it works, the tiered policy, and the verified convergence semantics live
-in [docs/architecture.md](docs/architecture.md).
+How it works and the verified semantics: [docs/architecture.md](docs/architecture.md).
 
 ## Install
 
@@ -40,7 +40,9 @@ pi install ~/projects/pi-ultraswitch
 ## Usage
 
 - **Status bar** — `⇄ zai/key-a · 28%/5h · 5%/wk · reset 01:41 | kimi-coding 0%/5h`,
-  refreshed every 90 s.
+  refreshed every 90 s. Shows YOUR session's provider and all providers' headroom.
+- **`/model`** — pick any model; the extension in YOUR session ensures the
+  provider behind it has a good key. Your choice affects only this session.
 - **`/uswitch`** — status table of every account across providers.
   Selecting an account in the menu switches to it.
   - `/uswitch` or `/uswitch status`
@@ -48,22 +50,18 @@ pi install ~/projects/pi-ultraswitch
     (same-provider preferred)
   - `/uswitch use <what>` — pick an account or a model. Both namespaces
     work: a **key label** (`key-a`, `zai-postindustria`, `kimi-main`, or
-    `provider/label`) switches the pool account; a **model id**
-    (`glm-5.3`, `k3`, or `provider/model`) steers the pool to that model's
-    provider AND sets this session's model to it. Bare form:
+    `provider/label`) switches the key; a **model id** (`glm-5.3`, `k3`,
+    or `provider/model`) sets YOUR session's model. Bare form:
     `/uswitch glm-5.3` works the same.
   - `/uswitch add [label]` — register a new key (validated against the
     provider's usage API before saving; clipboard option so the key is never
     displayed)
 - **`zswap`** — shell CLI for the zai store: `zswap` (cycle), `zswap <label>`,
   `zswap status`.
-- **`/model`** — picking a pool provider's model in Pi's own model picker
-  *steers the pool*: every session follows your choice; the extension never
-  "corrects" it back.
 
 ## Model mapping
 
-Which model you land on when the pool crosses providers — bidirectional
+Which model YOUR session lands on when it crosses providers — bidirectional
 pairs, overridable in `~/.pi/ultraswitch/config.json`:
 
 | zai | kimi-coding |
@@ -92,8 +90,7 @@ ln -sfn keys/<label> ~/.pi/zai-keys/current
 
 or interactively: `/uswitch add` (pick the provider, paste the key —
 validated before saving). Kimi keys live in `~/.pi/kimi-keys/keys/`. Labels
-are letters/digits/dot/dash/underscore; the key files are what the
-models.json commands resolve on every request.
+are letters/digits/dot/dash/underscore.
 
 **Pool config** — `~/.pi/ultraswitch/config.json`:
 
@@ -108,13 +105,10 @@ models.json commands resolve on every request.
 
 - `accounts."<provider>/<label>".max5hPct` — cap how much of that account's
   5-hour window ultraswitch will use (benched at the cap until the window
-  resets; `/uswitch` shows `(cap N%)`)
+  resets)
 - `mappings` — extra model equivalence pairs (config wins over the defaults)
-- `crossBalance` — allow gap-driven cross-provider switches (default `false`:
-  crossing happens when the active provider runs dry — see
-  [docs/architecture.md](docs/architecture.md))
-- `providers` — explicit pool membership/overrides (root, usageBase,
-  defaultModel); absent = the default zai + kimi-coding pool
+- `crossBalance` — allow gap-driven cross-provider switches (default `false`)
+- `providers` — explicit pool membership/overrides
 
 **Environment:** `PI_ULTRASWITCH_ROOT`, `PI_ULTRASWITCH_KIMI_ROOT` (key
 stores), `PI_ULTRASWITCH_MONITOR_BASE`, `PI_ULTRASWITCH_KIMI_BASE` (usage

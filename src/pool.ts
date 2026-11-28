@@ -1,6 +1,5 @@
 /**
- * The cross-provider pool: provider registry, account ids, pool state,
- * and the model mapping layer.
+ * Provider registry and model mapping.
  *
  * An ACCOUNT is a (provider, label) pair addressed as "provider/label"
  * (labels never contain "/" — the store's guard). A provider is one
@@ -8,18 +7,14 @@
  *   zai          ~/.pi/zai-keys    Z.ai monitor API (bare key)
  *   kimi-coding  ~/.pi/kimi-keys   Kimi /usages API (Bearer)
  *
- * Pool state lives next to the config: <config dir>/pool.json holds the
- * active provider and the cross-switch clock; each provider's own
- * state.json keeps its within-provider rotation state.
- *
- * The model mapping answers: "the session is on zai/glm-5.2 and the pool
- * switched to kimi-coding — which model?" Explicit pairs are bidirectional;
- * unmapped models fall back to the target provider's default.
+ * No global pool state: each session picks its own model, and the
+ * extension in that session ensures the provider behind it has a good
+ * key, crossing to the mapped equivalent on the other provider only
+ * when its own provider runs dry.
  */
 
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { readConfig, type PoolConfig } from "./config.ts";
 
 export type UsageKind = "zai" | "kimi";
@@ -33,13 +28,6 @@ export interface ProviderSpec {
   usageBase: string;
   /** fallback model "provider/model-id" for unmapped cross switches */
   defaultModel: string;
-}
-
-export interface PoolState {
-  version: 1;
-  activeProvider: string;
-  /** last cross-provider switch, epoch ms — the cross cooldown clock */
-  lastCrossAt?: number;
 }
 
 const DEFAULT_ZAI_ROOT = process.env.PI_ULTRASWITCH_ROOT ?? join(homedir(), ".pi", "zai-keys");
@@ -94,43 +82,6 @@ export function providerOf(account: string): string {
 export function labelOf(account: string): string {
   const slash = account.indexOf("/");
   return slash === -1 ? account : account.slice(slash + 1);
-}
-
-// --- pool state ---
-
-export function poolStatePath(): string {
-  return join(configDir(), "pool.json");
-}
-
-function configDir(): string {
-  // matches config.ts's default; kept here for the sibling pool.json
-  const env = process.env.PI_ULTRASWITCH_CONFIG;
-  return env ? dirname(env) : join(homedir(), ".pi", "ultraswitch");
-}
-
-export function readPoolState(): PoolState {
-  try {
-    const parsed = JSON.parse(readFileSync(poolStatePath(), "utf-8"));
-    if (parsed && typeof parsed === "object" && typeof (parsed as PoolState).activeProvider === "string") {
-      return parsed as PoolState;
-    }
-  } catch {
-    // fall through
-  }
-  return { version: 1, activeProvider: "zai" };
-}
-
-/** Atomic write, sanitized to the declared shape. */
-export function writePoolState(state: PoolState): void {
-  const sanitized: PoolState = {
-    version: 1,
-    activeProvider: state.activeProvider,
-    lastCrossAt: state.lastCrossAt,
-  };
-  const path = poolStatePath();
-  const tmp = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(sanitized, null, 2) + "\n");
-  renameSync(tmp, path);
 }
 
 // --- model mapping ---

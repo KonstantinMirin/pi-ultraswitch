@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { accountId, labelOf, providerOf, readPoolState, resolveTargetModel, writePoolState, providerSpecs } from "./pool.ts";
+import { join } from "node:path";
+import { accountId, labelOf, providerOf, resolveTargetModel, providerSpecs } from "./pool.ts";
 
 function withPoolDir<T>(fn: () => T): T {
   const dir = mkdtempSync(join(tmpdir(), "ultraswitch-pool-"));
@@ -22,22 +22,6 @@ test("account ids: roundtrip and unqualified labels", () => {
   assert.equal(labelOf("zai/key-a"), "key-a");
   assert.equal(providerOf("key-a"), "");
   assert.equal(labelOf("key-a"), "key-a");
-});
-
-test("pool state roundtrip sanitizes to the declared shape", () => {
-  withPoolDir(() => {
-    writePoolState({ version: 1, activeProvider: "kimi-coding", lastCrossAt: 42, bogus: "junk" } as never);
-    assert.deepEqual(readPoolState(), { version: 1, activeProvider: "kimi-coding", lastCrossAt: 42 });
-  });
-});
-
-test("pool state defaults to zai when missing or malformed", () => {
-  withPoolDir(() => {
-    assert.deepEqual(readPoolState(), { version: 1, activeProvider: "zai" });
-    writePoolState({ version: 1, activeProvider: "kimi-coding" });
-    writeFileSync(join(dirname(process.env.PI_ULTRASWITCH_CONFIG ?? ""), "pool.json"), "{ bad");
-    assert.deepEqual(readPoolState(), { version: 1, activeProvider: "zai" });
-  });
 });
 
 test("providerSpecs defaults include zai and kimi-coding with usage kinds", () => {
