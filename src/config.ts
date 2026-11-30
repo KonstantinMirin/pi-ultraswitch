@@ -4,7 +4,7 @@
  *   {
  *     "version": 1,
  *     "accounts": {
- *       "zai/zai-postindustria": { "max5hPct": 50 }
+ *       "zai/work": { "max5hPct": 50 }
  *     }
  *   }
  *

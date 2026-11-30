@@ -1,23 +1,18 @@
 # pi-ultraswitch
 
-Multi-provider, multi-account key rotation for the
-[Pi coding agent](https://github.com/earendil-works/pi-coding-agent): loop
-through the usage windows of your Z.AI (GLM) and Kimi (Moonshot) coding-plan
-subscriptions — per-session model control, automatic key rotation within a
-provider, automatic crossover when your provider runs dry, live usage in
-the status bar.
-
-How it works and the verified semantics: [docs/architecture.md](docs/architecture.md).
+Loop through the usage windows of your coding-plan subscriptions (Z.AI GLM,
+Kimi for Coding) in the [Pi coding agent](https://github.com/earendil-works/pi-coding-agent):
+rotate keys within a provider, cross to the equivalent model on another
+provider when yours runs dry, and come back when it recovers — no restarts,
+live usage in the status bar.
 
 ## Install
 
 ```bash
 pi install git:github.com/KonstantinMirin/pi-ultraswitch
-# or for development against a checkout:
-pi install ~/projects/pi-ultraswitch
 ```
 
-1. Add the per-provider key commands to `~/.pi/agent/models.json`:
+1. Add the key commands to `~/.pi/agent/models.json`:
 
    ```json
    {
@@ -28,43 +23,37 @@ pi install ~/projects/pi-ultraswitch
    }
    ```
 
-2. Make sure there is **no** stored credential for those providers in
-   `~/.pi/agent/auth.json` (a stored credential outranks models.json — run
-   `/logout zai` once, and do not `/login` them again).
-3. Add keys — see [Managing keys](#managing-keys-and-caps).
-4. `/reload` in each running session (new sessions pick everything up).
+2. Add keys (mode 600, one per line per subscription):
 
-`zswap` (CLI companion, zai store) needs node with TypeScript type stripping
-(≥ 23.6, or 22.6 with `--experimental-strip-types`).
+   ```bash
+   mkdir -p ~/.pi/zai-keys/keys ~/.pi/kimi-keys/keys
+   (umask 077; pbpaste > ~/.pi/zai-keys/keys/work)        # Z.AI key from clipboard
+   ln -sfn keys/work ~/.pi/zai-keys/current
+   (umask 077; pbpaste > ~/.pi/kimi-keys/keys/main)      # Kimi key from clipboard
+   ln -sfn keys/main ~/.pi/kimi-keys/current
+   ```
 
-## Usage
+3. `/reload` in each running session (new sessions pick everything up).
 
-- **Status bar** — `⇄ zai/key-a · 28%/5h · 5%/wk · reset 01:41 | kimi-coding 0%/5h`,
-  refreshed every 90 s. Shows YOUR session's provider and all providers' headroom.
-- **`/model`** — pick any model; that's your session's home. The
-  extension ensures the provider behind it has a good key — and if your
-  provider runs dry and you cross to the counterpart, you come back
-  automatically when it recovers (cross-back, cooldown-gated).
-- **`/uswitch`** — status table of every account across providers.
-  Selecting an account in the menu switches to it.
-  - `/uswitch` or `/uswitch status`
+## Use
+
+- **Status bar** shows your session's account and each provider's headroom,
+  refreshed every 90 s: `⇄ zai/work · 28%/5h · 5%/wk · reset 01:41 | kimi-coding 0%/5h`
+- **`/model`** — pick any model; that's your session's home. ultraswitch
+  keeps the provider behind it healthy and returns you to it after any
+  automatic crossover.
+- **`/uswitch`** — interactive status table (selecting an account switches
+  to it), plus:
   - `/uswitch next` — best available account other than the current one
-    (same-provider preferred)
-  - `/uswitch use <what>` — pick an account or a model. Both namespaces
-    work: a **key label** (`key-a`, `zai-postindustria`, `kimi-main`, or
-    `provider/label`) switches the key; a **model id** (`glm-5.3`, `k3`,
-    or `provider/model`) sets YOUR session's model. Bare form:
-    `/uswitch glm-5.3` works the same.
-  - `/uswitch add [label]` — register a new key (validated against the
-    provider's usage API before saving; clipboard option so the key is never
-    displayed)
-- **`zswap`** — shell CLI for the zai store: `zswap` (cycle), `zswap <label>`,
-  `zswap status`.
+  - `/uswitch use <label>` or `<model id>` — e.g. `use work`, `use glm-5.3`,
+    `use k3`; bare `/uswitch glm-5.3` works too
+  - `/uswitch add` — register a new key (validated before saving)
+- **`zswap`** — shell CLI for the zai store: `zswap`, `zswap <label>`, `zswap status`
 
 ## Model mapping
 
-Which model YOUR session lands on when it crosses providers — bidirectional
-pairs, overridable in `~/.pi/ultraswitch/config.json`:
+Where your session lands when it crosses providers (bidirectional,
+overridable in `~/.pi/ultraswitch/config.json`):
 
 | zai | kimi-coding |
 |---|---|
@@ -73,50 +62,33 @@ pairs, overridable in `~/.pi/ultraswitch/config.json`:
 | `glm-5.2-highspeed` | `kimi-k2.7-code-highspeed` |
 | `glm-5.3-flash` | `k3-256k` |
 
-```json
-{ "mappings": { "zai/glm-5.2": "kimi-coding/k3" } }
-```
+## Config (optional)
 
-Unmapped models fall back to the target provider's default
-(`zai/glm-5.2`, `kimi-coding/k3`); the thinking level carries over.
-
-## Managing keys and caps
-
-**Add a key** (per provider):
-
-```bash
-mkdir -p ~/.pi/zai-keys/keys
-(umask 077; pbpaste > ~/.pi/zai-keys/keys/<label>)     # key from clipboard, mode 600
-ln -sfn keys/<label> ~/.pi/zai-keys/current
-```
-
-or interactively: `/uswitch add` (pick the provider, paste the key —
-validated before saving). Kimi keys live in `~/.pi/kimi-keys/keys/`. Labels
-are letters/digits/dot/dash/underscore.
-
-**Pool config** — `~/.pi/ultraswitch/config.json`:
+`~/.pi/ultraswitch/config.json`:
 
 ```json
 {
-  "version": 1,
-  "accounts": { "zai/zai-postindustria": { "max5hPct": 50 } },
+  "accounts": { "zai/work": { "max5hPct": 50 } },
   "mappings": { "zai/glm-5.2": "kimi-coding/k3" },
-  "crossBalance": false
+  "crossBalance": false,
+  "policy": { "crossMinIntervalMs": 1800000 }
 }
 ```
 
-- `accounts."<provider>/<label>".max5hPct` — cap how much of that account's
-  5-hour window ultraswitch will use (benched at the cap until the window
-  resets)
-- `mappings` — extra model equivalence pairs (config wins over the defaults)
-- `crossBalance` — allow gap-driven cross-provider switches (default `false`)
-- `policy` — override policy constants (e.g.
-  `{ "policy": { "crossMinIntervalMs": 0 } }` to disable the cross
-  cooldown)
-- `providers` — explicit pool membership/overrides
+- `max5hPct` — cap an account's 5-hour window (benched at the cap until reset)
+- `mappings` — extra model equivalence pairs
+- `crossBalance` — also switch providers on usage gaps (default: only on
+  exhaustion)
+- `policy` — override policy constants (e.g. the cross cooldown)
 
-**Environment:** `PI_ULTRASWITCH_ROOT`, `PI_ULTRASWITCH_KIMI_ROOT` (key
-stores), `PI_ULTRASWITCH_MONITOR_BASE`, `PI_ULTRASWITCH_KIMI_BASE` (usage
-APIs), `PI_ULTRASWITCH_CONFIG` (pool config).
+## How it works, in principle
 
-Config edits apply on the next poll — no reloads.
+Each provider's key is resolved per request by the `!cat` command above, so
+flipping the `current` symlink moves every session at once, instantly.
+Within a provider, keys are kept within 8 points of each other
+(invisible — same model). When your provider has no usable account left,
+your session — and only your session — switches to the mapped model on the
+other provider, and returns home when it recovers. Usage percentages come
+from each provider's own usage API, polled every 90 seconds.
+
+Full details: [docs/architecture.md](docs/architecture.md).
