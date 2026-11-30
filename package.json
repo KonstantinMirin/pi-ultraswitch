@@ -1,6 +1,6 @@
 {
   "name": "pi-ultraswitch",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Loop through the usage limits of the coding plans of the OSS models — GLM (Z.AI) Coding Plan multi-account key rotation for the Pi coding agent: balanced quota usage, live usage in the status bar, auto-failover.",
   "type": "module",
   "license": "MIT",

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1] - 2026-11-30
+
+- Cross away only on true exhaustion (100%, weekly dead, confirmed key
+  failure, or 429-confirmed), not at the 95% approaching threshold.
+- Check the weekly/monthly quota in availability: an account at 0%/5h but
+  100% weekly is dead, not available.
+
 ## [0.2.0] - 2026-11-30
 
 - Per-session architecture: no global pool state. Each session owns its
