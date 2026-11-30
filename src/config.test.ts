@@ -29,14 +29,14 @@ test("max5hPct reads a member cap and ignores invalid values", () => {
     JSON.stringify({
       version: 1,
       accounts: {
-        "zai/zai-postindustria": { max5hPct: 50 },
+        "zai/work": { max5hPct: 50 },
         "zai/bad-negative": { max5hPct: -1 },
         "zai/bad-over": { max5hPct: 101 },
         "zai/bad-type": { max5hPct: "50" },
       },
     }),
     () => {
-      assert.equal(max5hPct("zai/zai-postindustria"), 50);
+      assert.equal(max5hPct("zai/work"), 50);
       assert.equal(max5hPct("zai/bad-negative"), undefined);
       assert.equal(max5hPct("zai/bad-over"), undefined);
       assert.equal(max5hPct("zai/bad-type"), undefined);
