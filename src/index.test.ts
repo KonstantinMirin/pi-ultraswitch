@@ -109,7 +109,7 @@ function makePi() {
     hasUI: true,
     model: { provider: "zai", id: "glm-5.2" },
     isIdle: () => true,
-    modelRegistry: {
+  modelRegistry: {
       find: (pid: string, id: string) =>
         (pid === "kimi-coding" && ["k3", "k3.1-pro"].includes(id)) ||
         (pid === "zai" && ["glm-5.2", "glm-5.3", "glm-5-turbo"].includes(id))
@@ -234,6 +234,79 @@ test("sustained 429s on zai escalate and rotate within the provider", async () =
   assert.ok(monitorHits > hitsBefore, "escalation re-polled the monitor");
   assert.equal(zaiTarget(), "keys/beta");
   assert.equal(zaiState().keys?.alpha?.deadUntil, FIXED_RESET_MS);
+});
+
+test("a single permanent monitor failure does not cross; two consecutive do", async () => {
+  zaiBodies.set(KEY_A, zaiOk(60));
+  zaiBodies.set(KEY_B, zaiOk(60));
+  kimiBodies.set(KEY_K, kimiOk(0.001));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "zai"); // home = zai
+
+  const permFail = { code: 401, msg: "bad key", success: false };
+  zaiBodies.set(KEY_A, permFail);
+  zaiBodies.set(KEY_B, permFail);
+  await handlers.session_start({}, ctx); // first failure: hold
+  assert.equal(ctx.model.provider, "zai"); // still home, no cross
+  assert.equal(zaiState().keys?.alpha?.deadUntil, undefined);
+
+  await handlers.session_start({}, ctx); // second failure: confirmed
+  assert.equal(ctx.model.provider, "kimi-coding"); // crossed
+  assert.ok(zaiState().keys?.alpha?.deadUntil! > Date.now(), "bench written");
+
+  // zai recovers: quotas healthy again → cross-back to the home model
+  zaiBodies.set(KEY_A, zaiOk(30));
+  zaiBodies.set(KEY_B, zaiOk(30));
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(process.env.PI_ULTRASWITCH_CONFIG ?? "", JSON.stringify({ version: 1, policy: { crossMinIntervalMs: 0 } }));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "zai");
+  assert.equal(ctx.model.id, "glm-5.2");
+  assert.ok(recorded.notifications.some((n) => n.text.includes("back on zai/glm-5.2")));
+
+  // cleanup: restore the default config
+  writeFileSync(process.env.PI_ULTRASWITCH_CONFIG ?? "", JSON.stringify({ version: 1 }));
+});
+
+test("cross-back respects the cooldown", async () => {
+  const { writeFileSync } = await import("node:fs");
+  zaiBodies.set(KEY_A, zaiOk(100));
+  zaiBodies.set(KEY_B, zaiOk(100));
+  kimiBodies.set(KEY_K, kimiOk(0.001));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "kimi-coding"); // crossed away
+
+  zaiBodies.set(KEY_A, zaiOk(30));
+  zaiBodies.set(KEY_B, zaiOk(30));
+  writeFileSync(process.env.PI_ULTRASWITCH_CONFIG ?? "", JSON.stringify({ version: 1, policy: { crossMinIntervalMs: 3_600_000 } }));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "kimi-coding"); // cooldown holds: no cross-back yet
+
+  writeFileSync(process.env.PI_ULTRASWITCH_CONFIG ?? "", JSON.stringify({ version: 1, policy: { crossMinIntervalMs: 0 } }));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "zai"); // cooldown cleared: cross-back
+  writeFileSync(process.env.PI_ULTRASWITCH_CONFIG ?? "", JSON.stringify({ version: 1 }));
+});
+
+test("a manual /model after crossing prevents automatic cross-back", async () => {
+  zaiBodies.set(KEY_A, zaiOk(100));
+  zaiBodies.set(KEY_B, zaiOk(100));
+  kimiBodies.set(KEY_K, kimiOk(0.001));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "kimi-coding"); // crossed away from zai
+
+  // user manually picks a kimi model — that becomes the new home
+  ctx.model = { provider: "kimi-coding", id: "k3.1-pro" };
+  await handlers.model_select({ model: ctx.model }, ctx);
+
+  zaiBodies.set(KEY_A, zaiOk(30));
+  zaiBodies.set(KEY_B, zaiOk(30));
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(process.env.PI_ULTRASWITCH_CONFIG ?? "", JSON.stringify({ version: 1, policy: { crossMinIntervalMs: 0 } }));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "kimi-coding"); // stays where the user put it
+  assert.equal(ctx.model.id, "k3.1-pro");
+  writeFileSync(process.env.PI_ULTRASWITCH_CONFIG ?? "", JSON.stringify({ version: 1 }));
 });
 
 test("429s on non-pool providers are ignored", async () => {

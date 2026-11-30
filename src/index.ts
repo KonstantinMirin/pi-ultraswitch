@@ -64,6 +64,18 @@ export default function ultraswitch(pi: ExtensionAPI) {
 
   // per-session: the model this session is on (tracked, never steered)
   let currentModelRef: string | null = null;
+  /** the model the user chose (session start + explicit /model or
+   *  /uswitch use); crossing away is temporary, we return when home
+   *  recovers */
+  let homeRef: string | null = null;
+  /** the home we crossed away from, if currently away */
+  let crossedAwayRef: string | null = null;
+  /** cooldown clock for cross switches (away and back) */
+  let lastCrossSwitchAt = 0;
+  /** one-shot marker so model_select can tell our own setModel from the user's */
+  let lastSelfSetRef: string | null = null;
+  /** consecutive permanent monitor failures per account (confirmation rule) */
+  const permaCount = new Map<string, number>();
 
   // 429 escalation state (this session's requests only)
   let fail429 = 0;
@@ -75,7 +87,8 @@ export default function ultraswitch(pi: ExtensionAPI) {
   }
 
   function policy(): PolicyOptions {
-    return { ...DEFAULT_POLICY, crossBalance: readConfig().crossBalance ?? false };
+    const cfg = readConfig();
+    return { ...DEFAULT_POLICY, ...(cfg.policy ?? {}), crossBalance: cfg.crossBalance ?? false };
   }
 
   function notify(text: string, level: "info" | "warning" | "error" = "info"): void {
@@ -171,12 +184,25 @@ export default function ultraswitch(pi: ExtensionAPI) {
     const fetched: KeyQuota = key
       ? await fetchAccountQuota(spec, key, label)
       : { label: account, ok: false, transient: true, error: "key file unreadable" };
-    const merged = fetched.transient && prev?.ok ? prev : fetched;
+
+    let merged: KeyQuota;
+    let consecutivePermanent: number;
+    if (!fetched.ok && !fetched.transient) {
+      // permanent failure: only bench after it confirms twice in a row;
+      // a single failure keeps the last-known good quota (like a transient)
+      consecutivePermanent = (permaCount.get(account) ?? 0) + 1;
+      permaCount.set(account, consecutivePermanent);
+      merged = consecutivePermanent < 2 && prev?.ok ? prev : fetched;
+    } else {
+      consecutivePermanent = 0;
+      permaCount.delete(account);
+      merged = fetched.transient && prev?.ok ? prev : fetched;
+    }
     quotas.set(account, merged);
 
     const state = store.readState(spec.root);
     state.keys ??= {};
-    state.keys[label] = { deadUntil: nextBench(fetched, state.keys[label]?.deadUntil, Date.now(), DEFAULT_POLICY, capFor(account)) };
+    state.keys[label] = { deadUntil: nextBench(merged, state.keys[label]?.deadUntil, Date.now(), DEFAULT_POLICY, capFor(account), consecutivePermanent) };
     store.writeState(state, spec.root);
     return merged;
   }
@@ -196,8 +222,10 @@ export default function ultraswitch(pi: ExtensionAPI) {
       notify(`no model '${target}' on ${pid} to cross to`, "error");
       return false;
     }
+    lastSelfSetRef = target;
     const ok = await pi.setModel(model);
     if (!ok) {
+      lastSelfSetRef = null;
       notify(`setModel(${target}) refused — auth not configured`, "error");
       return false;
     }
@@ -230,7 +258,45 @@ export default function ultraswitch(pi: ExtensionAPI) {
     state.lastSwitchAt = Date.now();
     store.writeState(state, spec.root);
     fail429 = 0;
+    lastCrossSwitchAt = Date.now();
+    crossedAwayRef = crossedAwayRef ?? homeRef; // remember where home was
     await switchMyModel(pid);
+    renderStatus();
+  }
+
+  /** If this session crossed away and the home provider has recovered,
+   *  return to the home model — the user pinned it for a reason. */
+  async function maybeCrossBack(): Promise<void> {
+    if (!crossedAwayRef || !homeRef) return;
+    const homePid = providerOf(crossedAwayRef);
+    if (myProvider() === homePid) {
+      crossedAwayRef = null;
+      return;
+    }
+    if (Date.now() - lastCrossSwitchAt < policy().crossMinIntervalMs) return;
+    const homeSpec = specFor(homePid);
+    if (!homeSpec) return;
+    const states = poolStates();
+    const p = policy();
+    const now = Date.now();
+    const hasAvailable = store.readKeyLabels(homeSpec.root).some((label) => {
+      const q = quotas.get(accountId(homePid, label));
+      return isAvailable(q, states[accountId(homePid, label)], now, p);
+    });
+    if (!hasAvailable) return;
+
+    const homeId = homeRef.slice(providerOf(homeRef).length + 1);
+    const model = uiCtx?.modelRegistry?.find?.(providerOf(homeRef), homeId);
+    if (!model) return;
+    lastSelfSetRef = homeRef;
+    const ok = await pi.setModel(model);
+    if (!ok) {
+      lastSelfSetRef = null;
+      return;
+    }
+    crossedAwayRef = null;
+    lastCrossSwitchAt = Date.now();
+    notify(`back on ${homeRef} (${homePid} recovered)`);
     renderStatus();
   }
 
@@ -249,6 +315,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
       }
       renderStatus();
       await maybeRotate();
+      await maybeCrossBack();
     } finally {
       polling = false;
     }
@@ -292,6 +359,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     uiCtx = ctx;
     if (ctx.model) currentModelRef = `${ctx.model.provider}/${ctx.model.id}`;
+    homeRef ??= currentModelRef; // first init only: the resumed model is home
     renderStatus();
     await pollAll();
     timer = setInterval(() => void pollAll(), POLL_INTERVAL_MS);
@@ -300,7 +368,15 @@ export default function ultraswitch(pi: ExtensionAPI) {
 
   pi.on("model_select", async (event) => {
     // track the model change — per-session, no steering, no pool state
-    currentModelRef = `${event.model.provider}/${event.model.id}`;
+    const ref = `${event.model.provider}/${event.model.id}`;
+    currentModelRef = ref;
+    if (ref === lastSelfSetRef) {
+      lastSelfSetRef = null; // our own cross/cross-back — home stays put
+      return;
+    }
+    // the user changed the model deliberately: that becomes the new home
+    homeRef = ref;
+    crossedAwayRef = null;
   });
 
   pi.on("session_shutdown", async () => {

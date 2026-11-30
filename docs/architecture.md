@@ -59,9 +59,20 @@ Gap-driven crossing is off by default (`crossBalance`) — a model change
 mid-conversation is expensive, so it happens at the wall, not on percentage
 gaps.
 
+**Cross-back:** the model the user chose is the session's home. After an
+exhaustion-driven cross away, the session returns to the home model as soon
+as the home provider has an available account again — cooldown-gated
+(`crossMinIntervalMs`, 30 min) to avoid flapping. A manual `/model` after
+crossing re-homes the session and cancels the automatic return.
+
+**Confirmation rule:** a permanent monitor failure (invalid key, no plan)
+benches an account only after two consecutive failures ~90 s apart; a
+single one keeps the last-known quota, like a transient hiccup. One flaky
+401 no longer forces a cross.
+
 **Transients are not exhaustion:** a monitor failure on the active account
-does not switch anything — only a confirmed exhaustion, a permanent key
-failure, or a bench earned earlier moves traffic.
+does not switch anything — only a confirmed exhaustion, a confirmed
+permanent key failure, or a bench earned earlier moves traffic.
 
 ## Model following (per-session)
 

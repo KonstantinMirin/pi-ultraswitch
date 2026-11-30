@@ -194,7 +194,9 @@ export function pickNext(
  *   exhaustedPct) → bench until the window's reset time
  * - ok and below → clear the bench
  * - transient monitor failure → keep the previous bench
- * - permanent failure (bad key / no plan) → bench for permanentBenchMs
+ * - permanent failure (bad key / no plan) → bench for permanentBenchMs,
+ *   but only once CONFIRMED (2 consecutive failures); a single permanent
+ *   failure keeps the previous bench, treated like a transient hiccup
  */
 export function nextBench(
   quota: KeyQuota,
@@ -202,11 +204,12 @@ export function nextBench(
   now: number,
   policy: PolicyOptions = DEFAULT_POLICY,
   maxPct?: number,
+  consecutivePermanent: number = 0,
 ): number | undefined {
   if (quota.ok) {
     const threshold = maxPct !== undefined ? maxPct : policy.exhaustedPct;
     return (quota.used5h ?? 0) >= threshold ? quota.reset5h : undefined;
   }
   if (quota.transient) return prevDeadUntil;
-  return now + policy.permanentBenchMs;
+  return consecutivePermanent >= 2 ? now + policy.permanentBenchMs : prevDeadUntil;
 }

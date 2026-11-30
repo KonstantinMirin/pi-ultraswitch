@@ -35,6 +35,14 @@ export interface ProviderConfig {
   defaultModel?: string;
 }
 
+export interface PolicyOverrides {
+  hysteresisPct?: number;
+  minIntervalMs?: number;
+  exhaustedPct?: number;
+  permanentBenchMs?: number;
+  crossMinIntervalMs?: number;
+}
+
 export interface PoolConfig {
   version: 1;
   accounts?: Record<string, AccountConfig>;
@@ -45,6 +53,8 @@ export interface PoolConfig {
   mappings?: Record<string, string>;
   /** allow gap-driven cross-provider switches (default: exhaustion only) */
   crossBalance?: boolean;
+  /** policy constant overrides */
+  policy?: PolicyOverrides;
 }
 
 export function configPath(): string {

@@ -132,9 +132,13 @@ test("nextBench: below the threshold clears the bench", () => {
   assert.equal(bench, undefined);
 });
 
-test("nextBench: permanent failure benches for the policy duration", () => {
-  const bench = nextBench({ label: "a", ok: false, error: "code 401" }, undefined, NOW);
-  assert.equal(bench, NOW + DEFAULT_POLICY.permanentBenchMs);
+test("nextBench: permanent failure needs confirmation — a single one keeps the previous bench", () => {
+  const single = nextBench({ label: "a", ok: false, error: "code 401" }, undefined, NOW, undefined, undefined, 1);
+  assert.equal(single, undefined);
+  const confirmed = nextBench({ label: "a", ok: false, error: "code 401" }, undefined, NOW, undefined, undefined, 2);
+  assert.equal(confirmed, NOW + DEFAULT_POLICY.permanentBenchMs);
+  const existing = nextBench({ label: "a", ok: false, error: "code 401" }, NOW + 777, NOW, undefined, undefined, 1);
+  assert.equal(existing, NOW + 777);
 });
 
 test("nextBench: transient failure keeps the previous bench", () => {

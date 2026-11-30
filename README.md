@@ -41,8 +41,10 @@ pi install ~/projects/pi-ultraswitch
 
 - **Status bar** — `⇄ zai/key-a · 28%/5h · 5%/wk · reset 01:41 | kimi-coding 0%/5h`,
   refreshed every 90 s. Shows YOUR session's provider and all providers' headroom.
-- **`/model`** — pick any model; the extension in YOUR session ensures the
-  provider behind it has a good key. Your choice affects only this session.
+- **`/model`** — pick any model; that's your session's home. The
+  extension ensures the provider behind it has a good key — and if your
+  provider runs dry and you cross to the counterpart, you come back
+  automatically when it recovers (cross-back, cooldown-gated).
 - **`/uswitch`** — status table of every account across providers.
   Selecting an account in the menu switches to it.
   - `/uswitch` or `/uswitch status`
@@ -108,6 +110,9 @@ are letters/digits/dot/dash/underscore.
   resets)
 - `mappings` — extra model equivalence pairs (config wins over the defaults)
 - `crossBalance` — allow gap-driven cross-provider switches (default `false`)
+- `policy` — override policy constants (e.g.
+  `{ "policy": { "crossMinIntervalMs": 0 } }` to disable the cross
+  cooldown)
 - `providers` — explicit pool membership/overrides
 
 **Environment:** `PI_ULTRASWITCH_ROOT`, `PI_ULTRASWITCH_KIMI_ROOT` (key
