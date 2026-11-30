@@ -82,6 +82,13 @@ test("an active label with no quota at all stays put — nothing was confirmed",
   assert.equal(d, null);
 });
 
+test("isAvailable: weekly/monthly exhaustion makes the account dead regardless of 5h", () => {
+  const q: KeyQuota = { label: "a", ok: true, used5h: 0, usedWeekly: 100 };
+  assert.equal(isAvailable(q, undefined, NOW), false);
+  const q2: KeyQuota = { label: "a", ok: true, used5h: 0, usedWeekly: 99 };
+  assert.equal(isAvailable(q2, undefined, NOW), true);
+});
+
 test("isAvailable: exhausted threshold and unknown quota", () => {
   assert.equal(isAvailable(quota("a", 94), undefined, NOW), true);
   assert.equal(isAvailable(quota("a", 95), undefined, NOW), false);

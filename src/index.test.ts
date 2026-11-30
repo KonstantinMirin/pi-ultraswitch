@@ -309,6 +309,62 @@ test("a manual /model after crossing prevents automatic cross-back", async () =>
   writeFileSync(process.env.PI_ULTRASWITCH_CONFIG ?? "", JSON.stringify({ version: 1 }));
 });
 
+test("a session approaching the limit (96% but < 100%) is NOT crossed away", async () => {
+  // put the session on kimi (healthy)
+  ctx.model = { provider: "kimi-coding", id: "k3" };
+  await handlers.model_select({ model: ctx.model }, ctx);
+  kimiBodies.set(KEY_K, kimiOk(0.001));
+  zaiBodies.set(KEY_A, zaiOk(60));
+  zaiBodies.set(KEY_B, zaiOk(60));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "kimi-coding"); // on kimi, healthy
+
+  // kimi approaches the wall (96% of 5h) but requests still work
+  kimiBodies.set(KEY_K, kimiOk(0.96));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "kimi-coding"); // stayed — not crossed
+});
+
+test("a session at 100% of the 5h window IS crossed away", async () => {
+  // session is on kimi from the previous test
+  kimiBodies.set(KEY_K, kimiOk(1.0)); // fully exhausted
+  zaiBodies.set(KEY_A, zaiOk(30));
+  zaiBodies.set(KEY_B, zaiOk(30));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "zai"); // crossed
+  assert.equal(setModelCalls[setModelCalls.length - 1], "zai/glm-5.2");
+});
+
+test("a session at 100% weekly but 0% of 5h IS crossed away (weekly exhaustion)", async () => {
+  // user picks k3 again
+  ctx.model = { provider: "kimi-coding", id: "k3" };
+  await handlers.model_select({ model: ctx.model }, ctx);
+  assert.equal(ctx.model.provider, "kimi-coding");
+
+  // kimi: 5h is 0% but monthly is exhausted (requests will 1310)
+  kimiBodies.set(KEY_K, { usages: { limit_5h: { used_ratio: 0, reset_time: "2030-01-01T00:00:00Z" }, limit_month_total: { used_ratio: 1.0, reset_time: "2030-01-01T00:00:00Z" } } });
+  zaiBodies.set(KEY_A, zaiOk(30));
+  zaiBodies.set(KEY_B, zaiOk(30));
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "zai"); // crossed away from the dead account
+});
+
+test("crossing does NOT land on an account whose weekly is exhausted", async () => {
+  // kimi dries → cross to zai. key-a has 0%/5h but 100% weekly (dead).
+  // zai-postindustria (beta) is healthy. The cross should land on beta.
+  ctx.model = { provider: "kimi-coding", id: "k3" };
+  await handlers.model_select({ model: ctx.model }, ctx);
+  kimiBodies.set(KEY_K, kimiOk(1.0)); // kimi exhausted
+  zaiBodies.set(KEY_A, { success: true, data: { level: "max", limits: [
+    { type: "TOKENS_LIMIT", unit: 3, percentage: 0, nextResetTime: FIXED_RESET_MS },
+    { type: "TOKENS_LIMIT", unit: 6, percentage: 100, nextResetTime: FIXED_RESET_MS },
+  ] } }); // key-a: 5h=0%, weekly=100% (dead)
+  zaiBodies.set(KEY_B, zaiOk(30)); // beta healthy
+  await handlers.session_start({}, ctx);
+  assert.equal(ctx.model.provider, "zai");
+  assert.equal(zaiTarget(), "keys/beta"); // landed on the healthy account, not the weekly-dead one
+});
+
 test("429s on non-pool providers are ignored", async () => {
   const hitsBefore = monitorHits;
   const otherCtx = { ...ctx, model: { provider: "anthropic" } };
@@ -318,6 +374,9 @@ test("429s on non-pool providers are ignored", async () => {
 });
 
 test("/uswitch use with a key label crosses the session to the other provider", async () => {
+  kimiBodies.set(KEY_K, kimiOk(0.02)); // healthy so the poll after use doesn't cross back
+  zaiBodies.set(KEY_A, zaiOk(30));
+  zaiBodies.set(KEY_B, zaiOk(30));
   await commands.uswitch.handler("use kimi-main", ctx);
   assert.equal(kimiTarget(), "keys/kimi-main");
   assert.equal(setModelCalls[setModelCalls.length - 1], "kimi-coding/k3");

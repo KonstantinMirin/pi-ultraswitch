@@ -89,7 +89,11 @@ export function isAvailable(
   if (!quota || !quota.ok) return false;
   if (state?.deadUntil !== undefined && state.deadUntil > now) return false;
   const threshold = state?.maxPct !== undefined ? state.maxPct : policy.exhaustedPct;
-  return (quota.used5h ?? 0) < threshold;
+  if ((quota.used5h ?? 0) >= threshold) return false;
+  // weekly/monthly quota exhausted → dead regardless of the 5h window:
+  // requests against it fail with 1310/1317 even at 0%/5h
+  if ((quota.usedWeekly ?? 0) >= 100) return false;
+  return true;
 }
 
 /** Available accounts ranked least-used first, label as tie-break. Shared by both pick variants. */

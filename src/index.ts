@@ -322,7 +322,12 @@ export default function ultraswitch(pi: ExtensionAPI) {
   }
 
   /** Decide and act: rotate keys within my provider, or cross my session
-   *  if my provider is dry. Other sessions are not affected. */
+   *  if my provider is dry. Other sessions are not affected.
+   *
+   *  Cross-provider is guarded: the 95% bench threshold routes NEW traffic
+   *  away, but a session already on the model keeps working until requests
+   *  actually fail — crossing only on true exhaustion (100%, confirmed
+   *  dead, or 429-confirmed), not on "approaching." */
   async function maybeRotate(): Promise<void> {
     const pid = myProvider();
     if (!pid) return;
@@ -351,8 +356,20 @@ export default function ultraswitch(pi: ExtensionAPI) {
       // same provider: rotate the key (global, invisible)
       rotateKey(pid, targetLabel, decision.reason);
     } else {
-      // cross-provider: switch MY session (per-session)
-      await crossSession(targetProvider, targetLabel);
+      // cross-provider: only when truly exhausted, not just approaching.
+      // fail429 >= 2 → requests are actually failing right now.
+      const aq = quotas.get(accountId(pid, label));
+      const trulyExhausted =
+        fail429 >= 2 ||
+        !aq ||
+        !aq.ok ||
+        (aq.used5h ?? 0) >= 100 ||
+        (aq.usedWeekly ?? 0) >= 100;
+      if (trulyExhausted) {
+        await crossSession(targetProvider, targetLabel);
+      }
+      // else: approaching the limit but requests still work — the session
+      // stays on its model; the 429 handler crosses when it actually fails
     }
   }
 
