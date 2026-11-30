@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.0] - 2026-11-30
+
+- Per-session architecture: no global pool state. Each session owns its
+  model; crossing affects only that session. Deleted pool.json,
+  convergence, and model steering.
+- Cross-back: after an exhaustion-driven cross, the session returns to its
+  home model automatically when the home provider recovers
+  (cooldown-gated; a manual /model cancels the return).
+- Permanent-failure confirmation: an account is benched as dead only
+  after two consecutive monitor failures; a single flaky 401 keeps the
+  last-known quota.
+- `/uswitch use` accepts model ids (e.g. `use glm-5.3`) in addition to key
+  labels; the status menu switches on selection; `/model` steering fixes.
+- Status bar rounds percentages and shows the whole pool with the active
+  account marked.
+- Policy constants overridable via `config.policy`.
+
 ## [0.1.0] - 2026-11-27
 
 - Initial release: multi-provider, multi-account key rotation for the Pi coding agent (Z.ai GLM + Kimi for Coding).
