@@ -1,5 +1,8 @@
 # Changelog
 
+## [0.3.1] - 2026-12-01
+# Changelog
+
 ## [0.2.1] - 2026-11-30
 
 - Cross away only on true exhaustion (100%, weekly dead, confirmed key
