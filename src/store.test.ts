@@ -54,6 +54,18 @@ test("label guard: readKey rejects path escapes, setCurrent/writeKeyFile throw",
   rmSync(root, { recursive: true, force: true });
 });
 
+test("setCurrent refuses to point at a key file that does not exist", () => {
+  const root = freshRoot();
+  store.writeKeyFile("real", "real-key-material", root);
+  store.setCurrent("real", root);
+
+  // simulate a key removed while a session was running
+  assert.throws(() => store.setCurrent("deleted-key", root));
+  assert.equal(store.readCurrent(root), "real"); // pointer unchanged
+  assert.ok(store.readKey("real", root) !== null); // the live key still resolves
+  rmSync(root, { recursive: true, force: true });
+});
+
 test("readCurrent returns null when no symlink", () => {
   const root = freshRoot();
   assert.equal(store.readCurrent(root), null);

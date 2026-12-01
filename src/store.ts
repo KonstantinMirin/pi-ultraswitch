@@ -100,6 +100,12 @@ export function readCurrent(root: string = defaultRoot()): string | null {
  */
 export function setCurrent(label: string, root: string = defaultRoot()): void {
   assertLabel(label);
+  // refuse to point at a key file that doesn't exist — a stale in-memory
+  // account (e.g. a key file removed while a session was running) would
+  // otherwise make every request resolve an empty key
+  if (!existsSync(join(root, "keys", label))) {
+    throw new Error(`key file '${label}' does not exist in ${root}/keys/`);
+  }
   const current = join(root, "current");
   const tmp = join(root, `.current.tmp.${process.pid}`);
   rmSync(tmp, { force: true });
