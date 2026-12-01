@@ -3,12 +3,16 @@
 The design rationale, the policy, and the verified runtime semantics. For
 install and daily use, see the [README](../README.md).
 
-## Core principle: per-session model, shared keys
+## Core principle: no switching until requests fail
 
-Each Pi session owns its model. The extension in that session ensures the
-provider behind that model has a good key, crossing to the mapped
-equivalent on the other provider only when its own provider runs dry.
-**Other sessions are not affected.**
+The extension monitors usage but never acts on it proactively. Keys rotate
+and providers cross only when requests actually fail with sustained 429s.
+The poll refreshes quotas and renders the status bar — nothing else.
+
+This is deliberate: proactive rotation based on usage percentages caused
+oscillation, surprise switches, and complex rules that never matched
+reality. The simplest correct behavior is: stay on the current key until
+it stops working, then switch to one that works.
 
 What's global (shared across sessions on the same provider):
 - Key files and the `current` symlink per provider — Pi resolves the key

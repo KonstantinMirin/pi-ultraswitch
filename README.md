@@ -2,9 +2,8 @@
 
 Loop through the usage windows of your coding-plan subscriptions (Z.AI GLM,
 Kimi for Coding) in the [Pi coding agent](https://github.com/earendil-works/pi-coding-agent):
-rotate keys within a provider, cross to the equivalent model on another
-provider when yours runs dry, and come back when it recovers — no restarts,
-live usage in the status bar.
+switch only when requests actually fail (429) — no restarts, live usage in
+the status bar.
 
 ## Install
 
@@ -39,9 +38,12 @@ pi install git:github.com/KonstantinMirin/pi-ultraswitch
 
 - **Status bar** shows your session's account and each provider's headroom,
   refreshed every 90 s: `⇄ zai/work · 28%/5h · 5%/wk · reset 01:41 | kimi-coding 0%/5h`
-- **`/model`** — pick any model; that's your session's home. ultraswitch
-  keeps the provider behind it healthy and returns you to it after any
-  automatic crossover.
+- **`/model`** — pick any model; the extension keeps the provider behind it
+  healthy. Your choice affects only this session.
+- **Switching is 429-driven only**: the extension never rotates keys or
+  crosses providers based on usage percentages. When requests fail with
+  sustained 429s, it switches to a working key (same provider first, then
+  cross). No balancing, no cross-back — just failure-driven failover.
 - **`/uswitch`** — interactive status table (selecting an account switches
   to it), plus:
   - `/uswitch next` — best available account other than the current one

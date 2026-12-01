@@ -34,7 +34,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { execSync } from "node:child_process";
 import { fetchQuota, type KeyQuota } from "./monitor.ts";
 import { fetchKimiQuota } from "./kimi.ts";
-import { DEFAULT_POLICY, isAvailable, nextBench, pickNext, pickTarget, type KeyState, type PolicyOptions } from "./rotation.ts";
+import { DEFAULT_POLICY, nextBench, pickNext, pickTarget, type KeyState, type PolicyOptions } from "./rotation.ts";
 import { max5hPct, readConfig } from "./config.ts";
 import {
   accountId,
@@ -64,15 +64,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
 
   // per-session: the model this session is on (tracked, never steered)
   let currentModelRef: string | null = null;
-  /** the model the user chose (session start + explicit /model or
-   *  /uswitch use); crossing away is temporary, we return when home
-   *  recovers */
-  let homeRef: string | null = null;
-  /** the home we crossed away from, if currently away */
-  let crossedAwayRef: string | null = null;
-  /** cooldown clock for cross switches (away and back) */
-  let lastCrossSwitchAt = 0;
-  /** one-shot marker so model_select can tell our own setModel from the user's */
+  // one-shot marker so model_select can tell our own setModel from the user's
   let lastSelfSetRef: string | null = null;
   /** consecutive permanent monitor failures per account (confirmation rule) */
   const permaCount = new Map<string, number>();
@@ -258,45 +250,7 @@ export default function ultraswitch(pi: ExtensionAPI) {
     state.lastSwitchAt = Date.now();
     store.writeState(state, spec.root);
     fail429 = 0;
-    lastCrossSwitchAt = Date.now();
-    crossedAwayRef = crossedAwayRef ?? homeRef; // remember where home was
     await switchMyModel(pid);
-    renderStatus();
-  }
-
-  /** If this session crossed away and the home provider has recovered,
-   *  return to the home model — the user pinned it for a reason. */
-  async function maybeCrossBack(): Promise<void> {
-    if (!crossedAwayRef || !homeRef) return;
-    const homePid = providerOf(crossedAwayRef);
-    if (myProvider() === homePid) {
-      crossedAwayRef = null;
-      return;
-    }
-    if (Date.now() - lastCrossSwitchAt < policy().crossMinIntervalMs) return;
-    const homeSpec = specFor(homePid);
-    if (!homeSpec) return;
-    const states = poolStates();
-    const p = policy();
-    const now = Date.now();
-    const hasAvailable = store.readKeyLabels(homeSpec.root).some((label) => {
-      const q = quotas.get(accountId(homePid, label));
-      return isAvailable(q, states[accountId(homePid, label)], now, p);
-    });
-    if (!hasAvailable) return;
-
-    const homeId = homeRef.slice(providerOf(homeRef).length + 1);
-    const model = uiCtx?.modelRegistry?.find?.(providerOf(homeRef), homeId);
-    if (!model) return;
-    lastSelfSetRef = homeRef;
-    const ok = await pi.setModel(model);
-    if (!ok) {
-      lastSelfSetRef = null;
-      return;
-    }
-    crossedAwayRef = null;
-    lastCrossSwitchAt = Date.now();
-    notify(`back on ${homeRef} (${homePid} recovered)`);
     renderStatus();
   }
 
@@ -314,20 +268,20 @@ export default function ultraswitch(pi: ExtensionAPI) {
         }
       }
       renderStatus();
-      await maybeRotate();
-      await maybeCrossBack();
+      // No proactive rotation: the poll only refreshes quotas and renders.
+      // Switching happens on 429s (the handler calls maybeRotate) or
+      // manually (/uswitch, /model). No balancing, no cross-back.
     } finally {
       polling = false;
     }
   }
 
-  /** Decide and act: rotate keys within my provider, or cross my session
-   *  if my provider is dry. Other sessions are not affected.
+  /** Decide and act on a 429: rotate to a working key on the same
+   *  provider, or cross if the provider is dry. Only called from the
+   *  429 handler — never proactively from the poll.
    *
-   *  Cross-provider is guarded: the 95% bench threshold routes NEW traffic
-   *  away, but a session already on the model keeps working until requests
-   *  actually fail — crossing only on true exhaustion (100%, confirmed
-   *  dead, or 429-confirmed), not on "approaching." */
+   *  Only exhaustion decisions act; balance decisions are ignored (the
+   *  user asked for no proactive switching). */
   async function maybeRotate(): Promise<void> {
     const pid = myProvider();
     if (!pid) return;
@@ -347,17 +301,15 @@ export default function ultraswitch(pi: ExtensionAPI) {
       0,
       policy(),
     );
-    if (!decision) return;
+    if (!decision || decision.reason !== "exhausted") return; // ignore balance
 
     const targetProvider = providerOf(decision.account);
     const targetLabel = decision.account.slice(targetProvider.length + 1);
 
     if (targetProvider === pid) {
-      // same provider: rotate the key (global, invisible)
       rotateKey(pid, targetLabel, decision.reason);
     } else {
-      // cross-provider: only when truly exhausted, not just approaching.
-      // fail429 >= 2 → requests are actually failing right now.
+      // cross-provider: only when truly exhausted
       const aq = quotas.get(accountId(pid, label));
       const trulyExhausted =
         fail429 >= 2 ||
@@ -368,15 +320,12 @@ export default function ultraswitch(pi: ExtensionAPI) {
       if (trulyExhausted) {
         await crossSession(targetProvider, targetLabel);
       }
-      // else: approaching the limit but requests still work — the session
-      // stays on its model; the 429 handler crosses when it actually fails
     }
   }
 
   pi.on("session_start", async (_event, ctx) => {
     uiCtx = ctx;
     if (ctx.model) currentModelRef = `${ctx.model.provider}/${ctx.model.id}`;
-    homeRef ??= currentModelRef; // first init only: the resumed model is home
     renderStatus();
     await pollAll();
     timer = setInterval(() => void pollAll(), POLL_INTERVAL_MS);
@@ -384,16 +333,11 @@ export default function ultraswitch(pi: ExtensionAPI) {
   });
 
   pi.on("model_select", async (event) => {
-    // track the model change — per-session, no steering, no pool state
     const ref = `${event.model.provider}/${event.model.id}`;
     currentModelRef = ref;
     if (ref === lastSelfSetRef) {
-      lastSelfSetRef = null; // our own cross/cross-back — home stays put
-      return;
+      lastSelfSetRef = null;
     }
-    // the user changed the model deliberately: that becomes the new home
-    homeRef = ref;
-    crossedAwayRef = null;
   });
 
   pi.on("session_shutdown", async () => {
